@@ -43,6 +43,8 @@ pub struct CacheEngine {
     cpu_turboquant_cache: Option<Vec<attention_rs::TurboquantLayerCache>>,
     cpu_swap_enabled: bool,
     num_layers: usize,
+    /// CUDA device ordinal — keys the per-device turboquant cache.
+    device_ordinal: usize,
 }
 
 impl CacheEngine {
@@ -95,6 +97,10 @@ impl CacheEngine {
             cpu_turboquant_cache,
             cpu_swap_enabled,
             num_layers: model_config.kv_cache_num_layers(),
+            device_ordinal: match device.location() {
+                candle_core::DeviceLocation::Cuda { gpu_id } => gpu_id,
+                _ => 0,
+            },
         };
 
         if cache_config.kvcache_dtype.is_turboquant() && !device.is_cpu() {
@@ -348,7 +354,7 @@ impl CacheEngine {
         }
         let started = Instant::now();
         let mut bytes = 0usize;
-        if !Self::turboquant_full_mode() {
+        if !self.turboquant_full_mode() {
             for i in 0..self.num_layers {
                 let (src_key_cache, src_value_cache) = self.cpu_cache.get(i).unwrap();
                 let mut gpu_cache = self.get_kv_cache();
@@ -368,7 +374,7 @@ impl CacheEngine {
         }
         let started = Instant::now();
         let mut bytes = 0usize;
-        if !Self::turboquant_full_mode() {
+        if !self.turboquant_full_mode() {
             for i in 0..self.num_layers {
                 let gpu_cache = self.get_kv_cache();
                 let (src_key_cache, src_value_cache) = gpu_cache.get(i).unwrap().clone();
@@ -393,7 +399,51 @@ impl CacheEngine {
 
         // NOTE(EricLBuehler): This may synchronize the CPU and GPU
         unsafe {
-            copy_blocks(key_caches, value_caches, src_to_dst)?;
+            copy_blocks(key_caches, value_caches, src_to_dst.clone())?;
+        }
+        drop(gpu_cache);
+        self.copy_turboquant(&src_to_dst)?;
+        Ok(())
+    }
+
+    /// Mirrors `copy()`'s block copy-on-write into the TurboQuant per-layer
+    /// buffers (`v_absmax`/`v_quant`, and `k_absmax`/`k_quant` for
+    /// turbo4/turbo3) — `copy()` above only copies the standard
+    /// `key_caches`/`value_caches` tensors via `copy_blocks`, which is fine
+    /// for `None`/turbo8's *standard* K storage, but leaves turboquant's
+    /// own buffers at the destination block completely untouched. Any
+    /// consumer relying on `blocks_to_copy` (prefix-cache copy-on-write —
+    /// e.g. a shared persona-reference/continuation-tail prefix that later
+    /// forks) would decode turbo8/turbo4/turbo3 V (and turbo4/turbo3 K)
+    /// from whatever stale/uninitialized data previously occupied the
+    /// destination block, silently corrupting attention for every token
+    /// whose KV lives there — not a crash, not a NaN, just wrong numbers
+    /// that compound as more blocks get shared/copied over a long session.
+    /// Root-caused from a real production run producing progressively
+    /// worse (not crashing) audio under `kv_compression: turbo8` with
+    /// `prefix_cache_enabled: true`.
+    fn copy_turboquant(&self, src_to_dst: &HashMap<usize, Vec<usize>>) -> Result<()> {
+        if attention_rs::get_turboquant_mode(self.device_ordinal).is_none() {
+            return Ok(());
+        }
+        for layer_idx in 0..self.num_layers {
+            let copied = attention_rs::with_turboquant_layer(self.device_ordinal, layer_idx, |layer, _mode| -> Result<()> {
+                for (&src, dsts) in src_to_dst.iter() {
+                    for &dst in dsts {
+                        let mapping = HashMap::from([(src, dst)]);
+                        attention_rs::cache::swap_blocks(&layer.v_absmax, &layer.v_absmax, &mapping)?;
+                        attention_rs::cache::swap_blocks(&layer.v_quant, &layer.v_quant, &mapping)?;
+                        if let (Some(k_absmax), Some(k_quant)) = (&layer.k_absmax, &layer.k_quant) {
+                            attention_rs::cache::swap_blocks(k_absmax, k_absmax, &mapping)?;
+                            attention_rs::cache::swap_blocks(k_quant, k_quant, &mapping)?;
+                        }
+                    }
+                }
+                Ok(())
+            });
+            if let Some(result) = copied {
+                result?;
+            }
         }
         Ok(())
     }
@@ -513,13 +563,17 @@ impl CacheEngine {
             layers.len(),
             num_gpu_blocks,
         );
-        attention_rs::init_turboquant_cache(mode, layers, cache_config.block_size);
+        let device_ordinal = match device.location() {
+            candle_core::DeviceLocation::Cuda { gpu_id } => gpu_id,
+            _ => 0,
+        };
+        attention_rs::init_turboquant_cache(device_ordinal, mode, layers, cache_config.block_size);
         Ok(())
     }
 
-    fn turboquant_full_mode() -> bool {
+    fn turboquant_full_mode(&self) -> bool {
         matches!(
-            attention_rs::get_turboquant_mode(),
+            attention_rs::get_turboquant_mode(self.device_ordinal),
             Some(attention_rs::TurboquantMode::Turbo4) | Some(attention_rs::TurboquantMode::Turbo3)
         )
     }
@@ -540,7 +594,8 @@ impl CacheEngine {
         };
         let mut bytes = 0usize;
         for (layer_idx, cpu_layer) in cpu_layers.iter().enumerate() {
-            let layer_bytes = attention_rs::with_turboquant_layer(layer_idx, |gpu_layer, _| {
+            let layer_bytes =
+                attention_rs::with_turboquant_layer(self.device_ordinal, layer_idx, |gpu_layer, _| {
                 let mut bytes = 0usize;
                 if swap_in {
                     bytes += Self::swap_tensor(&cpu_layer.v_absmax, &gpu_layer.v_absmax, mapping)?;
