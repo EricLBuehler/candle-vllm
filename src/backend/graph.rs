@@ -1044,7 +1044,12 @@ impl<M: CudaGraphModule> GraphCapturer<M> {
                 }
 
                 let s_mapping = input_metadata.slot_mapping.as_ref();
-                graph_vars.slot_mapping.zero_()?;
+                let neg_ones = Tensor::full(
+                    -1i64,
+                    graph_vars.slot_mapping.shape(),
+                    graph_vars.slot_mapping.device(),
+                )?;
+                graph_vars.slot_mapping.copy_(&neg_ones, 0)?;
                 graph_vars.slot_mapping.copy_(&s_mapping, 0)?;
 
                 let c_lens = input_metadata.context_lens.as_ref().unwrap();
@@ -1052,8 +1057,14 @@ impl<M: CudaGraphModule> GraphCapturer<M> {
                 graph_vars.context_lens.copy_(&c_lens, 0)?;
 
                 let b_tables = input_metadata.block_tables.as_ref().unwrap();
+                let num_blocks = b_tables.dim(1)?;
+                if num_blocks > max_num_blocks {
+                    candle_core::bail!(
+                        "block_tables width ({num_blocks}) exceeds max_num_blocks ({max_num_blocks})"
+                    );
+                }
                 let padded_table = b_tables
-                    .pad_with_zeros(1, 0, max_num_blocks - b_tables.dim(1)?)?
+                    .pad_with_zeros(1, 0, max_num_blocks - num_blocks)?
                     .contiguous()?;
 
                 graph_vars.block_tables.zero_()?;
