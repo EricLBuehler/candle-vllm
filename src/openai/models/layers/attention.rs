@@ -973,6 +973,9 @@ pub struct QuantizedAttention {
     attention_wq: QMatMul,
     attention_wk: QMatMul,
     attention_wv: QMatMul,
+    attention_wqkv: Option<QMatMul>,
+    qkv_splits: Option<[usize; 3]>,
+    attention_bqkv: Option<Tensor>,
     attention_bq: Option<Tensor>,
     attention_bk: Option<Tensor>,
     attention_bv: Option<Tensor>,
@@ -1087,10 +1090,50 @@ impl QuantizedAttention {
         let q_out_dim = attention_wq.shape().dims()[0];
         let attn_output_gate = q_out_dim == expected_q_dim * 2;
 
+        // GGUF Q/K/V tensors share the same input width and quantization
+        // format. Concatenate their quantized rows directly so decoding can
+        // use one quantized matvec without dequantizing and requantizing.
+        let packed_qkv = if attention_wq.dtype() == attention_wk.dtype()
+            && attention_wq.dtype() == attention_wv.dtype()
+            && attention_wq.shape().dims().len() == 2
+            && attention_wk.shape().dims().len() == 2
+            && attention_wv.shape().dims().len() == 2
+            && attention_wq.shape().dims()[1] == attention_wk.shape().dims()[1]
+            && attention_wq.shape().dims()[1] == attention_wv.shape().dims()[1]
+        {
+            candle_core::quantized::QTensor::cat_rows(&[
+                attention_wq.as_ref(),
+                attention_wk.as_ref(),
+                attention_wv.as_ref(),
+            ])
+            .ok()
+        } else {
+            None
+        };
+        let qkv_splits = packed_qkv.as_ref().map(|_| {
+            [
+                attention_wq.shape().dims()[0],
+                attention_wk.shape().dims()[0],
+                attention_wv.shape().dims()[0],
+            ]
+        });
+        let packed_qkv = packed_qkv.and_then(|weight| QMatMul::from_qtensor(weight).ok());
+        let attention_bqkv = match (&attention_bq, &attention_bk, &attention_bv) {
+            (Some(q), Some(k), Some(v)) => Tensor::cat(&[q, k, v], 0).ok(),
+            (None, None, None) => None,
+            _ => None,
+        };
+
         Ok(QuantizedAttention {
             attention_wq: QMatMul::from_arc(attention_wq)?,
             attention_wk: QMatMul::from_arc(attention_wk)?,
             attention_wv: QMatMul::from_arc(attention_wv)?,
+            attention_wqkv: packed_qkv,
+            qkv_splits: qkv_splits.filter(|_| {
+                attention_bqkv.is_some()
+                    || (attention_bq.is_none() && attention_bk.is_none() && attention_bv.is_none())
+            }),
+            attention_bqkv,
             attention_bq,
             attention_bk,
             attention_bv,
@@ -1133,26 +1176,37 @@ impl QuantizedAttention {
     ) -> Result<Tensor> {
         let (seq_len, _) = x.dims2()?;
 
-        let q_raw = qmatmul_forward(&self.attention_wq, x)?;
-        let k = qmatmul_forward(&self.attention_wk, x)?;
-        let v = qmatmul_forward(&self.attention_wv, x)?;
-
-        let q_raw = if let Some(bq) = &self.attention_bq {
-            q_raw.broadcast_add(bq)?
+        let (q_raw, k, v) = if let (Some(qkv), Some([q_size, k_size, v_size])) =
+            (&self.attention_wqkv, self.qkv_splits)
+        {
+            let mut fused = qmatmul_forward(qkv, x)?;
+            if let Some(bias) = &self.attention_bqkv {
+                fused = fused.broadcast_add(bias)?;
+            }
+            let q = fused.narrow(1, 0, q_size)?.contiguous()?;
+            let k = fused.narrow(1, q_size, k_size)?.contiguous()?;
+            let v = fused.narrow(1, q_size + k_size, v_size)?.contiguous()?;
+            (q, k, v)
         } else {
-            q_raw
-        };
-
-        let k = if let Some(bk) = &self.attention_bk {
-            k.broadcast_add(bk)?
-        } else {
-            k
-        };
-
-        let v = if let Some(bv) = &self.attention_bv {
-            v.broadcast_add(bv)?
-        } else {
-            v
+            let q_raw = qmatmul_forward(&self.attention_wq, x)?;
+            let k = qmatmul_forward(&self.attention_wk, x)?;
+            let v = qmatmul_forward(&self.attention_wv, x)?;
+            let q_raw = if let Some(bq) = &self.attention_bq {
+                q_raw.broadcast_add(bq)?
+            } else {
+                q_raw
+            };
+            let k = if let Some(bk) = &self.attention_bk {
+                k.broadcast_add(bk)?
+            } else {
+                k
+            };
+            let v = if let Some(bv) = &self.attention_bv {
+                v.broadcast_add(bv)?
+            } else {
+                v
+            };
+            (q_raw, k, v)
         };
 
         let local_q_dim = self.n_head * self.head_dim;
