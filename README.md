@@ -81,29 +81,27 @@ candle-vllm --d 0,1 --m /home/data/Qwen3.5-35B-A3B-GGUF/ --ui-server
 
 ## 📈 Performance
 
-> Single-request decode speed (input 4k, output 1k, on `Hopper` 80G)
+> Latest decode references from xInfer. Hardware varies by row; the listed formats include GGUF, FP8, and NVFP4.
 
-| # | Model | BF16 (Decode Speed / req) | Quantized |
-|---|---|---|---|
-| 1 | **LLAMA** | 119 tks/s (8B) | 163 tks/s (8B, Q4K), 171 tks/s (8B, **Marlin**) |
-| 2 | **Mistral** | 122 tks/s (7B) | 181 tks/s (7B, Q4K), 190 tks/s (7B, **Marlin**) |
-| 3 | **Phi3/Phi4** | 153 tks/s (3.8B) | 196 tks/s (3.8B, Q4K) |
-| 4 | **QWen2/Qwen3 Dense** | 127 tks/s (8B) | 154 tks/s **(8B, Q4K)** |
-| 5 | **QWen3 MoE** | 102 tks/s **(30B)** | 124 tks/s **(30B, Q4K)** |
-| 6 | **QWen3-Next MoE** | 80 tks/s **(80B, BF16, tp=2)** | 89 tks/s **(AWQ, tp=1)** |
-| 7 | **QWen3.5/3.6/3.8 Dense** | 36 tks/s **(27B, BF16)** | 49/58 tks/s **(27B, Q4K / FP8)** |
-| 8 | **QWen3.5/3.6 MoE** | 90 tks/s **(35B)** | 118 tks/s **(35B, FP8)** |
-| 9 | **Yi** | 168 tks/s (6B) | 199 tks/s (6B, Q4K) |
-| 10 | **StableLM** | 251 tks/s (3B) | - |
-| 11 | **Gemma-2/Gemma-3** | 103 tks/s (9B) | 130 tks/s (9B, **Marlin**) |
-| 12 | **DeepSeek V2/V3/V3.2/R1** | TBD | ~20 tks **(AWQ 671B, tp=8, offloading)** |
-| 13 | **QwQ-32B** | 51 tks/s **(32B, tp=2)** | 70 tks/s **(32B, Q4K)** |
-| 14 | **GLM4** | 96 tks/s **(9B)** | 139 tks/s **(9B, Q4K)** |
-| 15 | **GLM4.7 Flash** | TBD | 82 tks/s **(31B, Software NVFP4)** |
-| 16 | **LLama4** | TBD | 47 tks/s **(107B, Software NVFP4)** |
-| 17 | **Gemma4** | (26B) 83 tks/s | 82 tks/s **(26B, Software NVFP4)** |
-| 18 | **MiniMax-M2.5/M2.7** | TBD | 72 tks/s **(229B, Software NVFP4, TP=2)** |
-| 19 | **GLM-5.2** | TBD | Supported **(FP8, tp=8)** |
+| Model | Format | Size | Hardware | Decode speed |
+|---|---|---:|---|---:|
+| Ministral-3-3B (multimodal) | ISQ (BF16→Q4K) | 3B | A100 | **193.67 tok/s** |
+| Qwen3-VL-8B-Instruct (multimodal) | Q8_0 | 8B | A100 | **112.51 tok/s** |
+| Llama-3.1-8B | ISQ (BF16→Q4K) | 8B | A100 | **133.10 tok/s** |
+| DeepSeek-R1-0528-Qwen3-8B | Q4_K_M | 8B | A100 | **161.60 tok/s** |
+| GLM-4-9B-0414 | Q4_K_M | 9B | A100 | **92.10 tok/s** |
+| QwQ-32B | Q4_K_M | 32B | A100 | **55.65 tok/s** |
+| Qwen3-30B-A3B | NVFP4 | 30B MoE | RTX 5090 | **197.29 tok/s** |
+| Qwen3-30B-A3B | NVFP4 (software FP4) | 30B MoE | V100 | **72.86 tok/s** |
+| Qwen3-Next-80B | AWQ | 80B MoE | Hopper | **90 tok/s** |
+| Qwen3.5/3.6/3.8-27B | Q4_K_M / IQ4 (GGUF) | 27B dense | Not specified | **61.9 tok/s** |
+| Qwen3.5/3.6/3.8-27B | FP8 | 27B dense | Hopper | **52.2 tok/s** |
+| Qwen3.6-35B-A3B | FP8 | 35B MoE | Hopper | **120 tok/s** |
+| Qwen4-35B-A3B-FP8 | FP8 MoE + FP8 PLE (host RAM) | 35B (3B active) | Not specified | **71.59 tok/s** |
+| GLM4.7 Flash | NVFP4 (software FP4) | 30B MoE | Hopper | **79 tok/s** |
+| Gemma4-31B | ISQ (BF16→Q4K) | 31B dense | Hopper | **55 tok/s** |
+| Gemma4-26B-A4B | NVFP4 | 26B MoE | RTX 5090 | **137.23 tok/s** |
+| MiniMax-M2.5 | NVFP4 (software FP4, TP=2) | 229B MoE | Hopper | **64.50 tok/s** |
 
 <details>
 <summary><b>Demo Video — GPU & Apple Silicon</b></summary>
@@ -132,6 +130,7 @@ Chat demo on **Apple Silicon** (M4, 16GB unified memory, Q2K, QWen3-8B)
 - Support Chunked Prefilling (default chunk size 8K)
 - Support CUDA Graph
 - Support Qwen3.5 MTP speculative decoding with CUDA Graph via `--mtp`
+- Support Qwen4 dense, MoE, and Qwen4-Exp hybrid models, including QSA attention and Turbo8 KV cache
 - Support external DFlash2 speculative decoding via `--draft-model` and `--num-speculative-tokens`
 - Support Model Context Protocol (MCP) and OpenAI-compatible tool calling
 - Support Prefix Caching

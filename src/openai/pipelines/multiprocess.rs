@@ -313,8 +313,19 @@ impl LLMEngine {
             mamba_slot_mapping: None,
             slot_mapping,
             block_tables,
-            block_tables_host: None,
-            context_lens_host: None,
+            // QSA prefill needs host page IDs. Reuse the rows already sent for the device table.
+            block_tables_host: (payload.is_prefill && payload.block_tables_cols > 0).then(|| {
+                payload
+                    .block_tables_flat
+                    .chunks_exact(payload.block_tables_cols)
+                    .map(<[u32]>::to_vec)
+                    .collect()
+            }),
+            context_lens_host: if payload.is_prefill {
+                payload.context_lens.clone()
+            } else {
+                None
+            },
             context_lens,
             cu_seqlens_q,
             cu_seqlens_k,

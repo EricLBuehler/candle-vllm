@@ -447,6 +447,12 @@ impl Attention {
                 | "Qwen3_5MoeForConditionalGeneration"
                 | "Qwen3NextForCausalLM"
                 | "Qwen3NextForConditionalGeneration"
+                | "Qwen4ExpForCausalLM"
+                | "Qwen4ExpForConditionalGeneration"
+                | "Qwen4ForCausalLM"
+                | "Qwen4ForConditionalGeneration"
+                | "Qwen4MoeForCausalLM"
+                | "Qwen4MoeForConditionalGeneration"
         );
         // MLX NVFP4 checkpoints contain the already-materialized norm weights;
         // applying the Gemma/Qwen +1 convention a second time is incorrect.
@@ -713,6 +719,30 @@ impl Attention {
         input_metadata: &InputMetadata,
         q_scale: Option<&Tensor>,
     ) -> Result<Tensor> {
+        self.forward_inner(
+            xs,
+            rotary_emb,
+            attention_mask,
+            input_positions,
+            cache,
+            input_metadata,
+            q_scale,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_inner(
+        &self,
+        xs: &Tensor,
+        rotary_emb: Option<&ScalingRotaryEmbedding>,
+        attention_mask: Option<&Vec<Tensor>>,
+        input_positions: &Tensor,
+        cache: Option<(&Tensor, &Tensor)>,
+        input_metadata: &InputMetadata,
+        q_scale: Option<&Tensor>,
+        qsa: Option<(&Tensor, usize)>,
+    ) -> Result<Tensor> {
         let (seq_len, _) = xs.dims2()?;
 
         let (query_states, key_states, value_states) = match &self.qkv_proj {
@@ -796,9 +826,26 @@ impl Attention {
             v
         };
 
-        let y = self
-            .attn
-            .forward(
+        let y = if let Some((selected_groups, compress_ratio)) = qsa {
+            let (key_cache, value_cache) = cache.ok_or_else(|| {
+                candle_core::Error::Msg("Qwen4 QSA requires paged K/V cache tensors".into())
+            })?;
+            self.attn.forward_qsa_sparse(
+                &q,
+                &k,
+                &v,
+                key_cache,
+                value_cache,
+                selected_groups,
+                input_positions,
+                input_metadata,
+                compress_ratio,
+                self.num_kv_heads,
+                self.head_dim,
+                self.softcapping,
+            )?
+        } else {
+            self.attn.forward(
                 &q,
                 &k,
                 &v,
@@ -808,7 +855,8 @@ impl Attention {
                 input_metadata,
                 self.softcapping,
             )?
-            .reshape((seq_len, ()))?;
+        }
+        .reshape((seq_len, ()))?;
 
         let y = if let Some(gate) = q_gate {
             let gate = if gate.dtype() != y.dtype() {
@@ -823,6 +871,30 @@ impl Attention {
 
         let y = self.o_proj.forward(&y.to_dtype(xs.dtype())?)?;
         Ok(y)
+    }
+
+    /// Qwen4 QSA uses the normal model projections and normalization, then
+    /// asks attention-rs to visit only the compressed cache groups selected by
+    /// the QSA indexer. K/V updates still use the shared paged cache.
+    pub fn forward_qsa_sparse(
+        &self,
+        xs: &Tensor,
+        input_positions: &Tensor,
+        cache: Option<(&Tensor, &Tensor)>,
+        input_metadata: &InputMetadata,
+        selected_groups: &Tensor,
+        compress_ratio: usize,
+    ) -> Result<Tensor> {
+        self.forward_inner(
+            xs,
+            Some(self.rotary_emb.as_ref()),
+            None,
+            input_positions,
+            cache,
+            input_metadata,
+            None,
+            Some((selected_groups, compress_ratio)),
+        )
     }
 
     pub fn forward(

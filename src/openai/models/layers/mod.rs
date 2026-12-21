@@ -9,6 +9,7 @@ pub mod moe;
 pub mod others;
 pub mod qrmsnorm;
 pub mod quantized_var_builder;
+pub mod qwen4;
 pub mod rotary_emb;
 
 use candle_core::quantized::GgmlDType;

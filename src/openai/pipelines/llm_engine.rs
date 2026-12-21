@@ -854,7 +854,13 @@ impl LLMEngine {
             pipeline.set_mamba_prefix_cache_capacity(mamba_prefix_capacity);
             #[cfg(all(feature = "cuda", feature = "graph"))]
             {
-                pipeline.clamp_graph_capture_batches(scheduler_config.max_num_parallel_reqs);
+                // The scheduler cannot execute more than max_num_seqs, even
+                // when cache planning reserves additional parallel capacity.
+                // Capturing graphs for that unused capacity wastes substantial
+                // GPU memory on hybrid models and can OOM during startup.
+                let graph_batch_capacity =
+                    scheduler_config.max_num_seqs.min(mamba_slot_capacity).max(1);
+                pipeline.clamp_graph_capture_batches(graph_batch_capacity);
                 pipeline.clamp_mamba_graph_capture_batches(mamba_slot_capacity);
             }
         }

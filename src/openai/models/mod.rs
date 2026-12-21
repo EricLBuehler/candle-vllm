@@ -29,6 +29,7 @@ pub mod qwen3_5;
 pub mod qwen3_5_moe;
 pub mod qwen3_5_mtp;
 pub mod qwen3_moe;
+pub mod qwen4;
 pub mod qwen3_vl;
 pub mod stable_lm;
 pub mod utils;
@@ -502,7 +503,6 @@ impl fmt::Debug for QuantConfig {
             .field("checkpoint_format", &self.checkpoint_format)
             .field("format", &self.format)
             .field("weight_block_size", &self.weight_block_size)
-            .field("modules_to_not_convert", &self.modules_to_not_convert)
             .field("is_mlx_nvfp4", &self.is_mlx_nvfp4)
             .field("is_compressed_tensors", &self.is_compressed_tensors)
             .finish()
@@ -1046,10 +1046,12 @@ pub struct Qwen3HybridRawConfig {
     pub linear_num_key_value_heads: Option<usize>,
     pub linear_key_head_dim: Option<usize>,
     pub linear_value_head_dim: Option<usize>,
+    pub output_gate_type: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Qwen3HybridConfig {
+    pub gate_sigmoid: bool,
     pub layer_types: Vec<String>,
     pub conv_kernel_size: usize,
     pub num_v_heads: usize,
@@ -1067,6 +1069,12 @@ pub fn is_qwen3_hybrid_arch_name(arch: &str) -> bool {
             | "Qwen3_5ForConditionalGeneration"
             | "Qwen3_5MoeForConditionalGeneration"
             | "Qwen3NextForConditionalGeneration"
+            | "Qwen4ExpForCausalLM"
+            | "Qwen4ExpForConditionalGeneration"
+            | "Qwen4ForCausalLM"
+            | "Qwen4ForConditionalGeneration"
+            | "Qwen4MoeForCausalLM"
+            | "Qwen4MoeForConditionalGeneration"
     )
 }
 
@@ -1139,6 +1147,8 @@ pub fn resolve_qwen3_hybrid_config(config: &Config) -> Qwen3HybridConfig {
     let conv_kernel_size = raw_cfg.conv_kernel_size.unwrap_or(4);
 
     Qwen3HybridConfig {
+        gate_sigmoid: raw_cfg.output_gate_type.as_deref()
+            .is_some_and(|gate| gate.eq_ignore_ascii_case("sigmoid")),
         layer_types,
         conv_kernel_size,
         num_v_heads,
@@ -1160,7 +1170,7 @@ impl Config {
         if let Some(layer_types) = qwen3_hybrid_layer_types(self) {
             return layer_types
                 .iter()
-                .filter(|lt| lt.as_str() == "full_attention")
+                .filter(|lt| lt.as_str() != "linear_attention")
                 .count();
         }
         self.num_hidden_layers

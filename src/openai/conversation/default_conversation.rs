@@ -111,6 +111,17 @@ fn template_supports_thinking(chat_template: Option<&str>) -> bool {
 }
 
 fn normalize_template_source(source: &str) -> String {
+    // Hugging Face's tokenizer templates may wrap assistant output in
+    // `{% generation %}` blocks. They annotate generated spans for training;
+    // Minijinja has no `generation` statement, and the markers do not change
+    // the rendered prompt.
+    static GENERATION_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    let generation_tag_re = GENERATION_TAG_RE.get_or_init(|| {
+        Regex::new(r"(?m)^\s*\{%-?\s*(?:end)?generation\s*-?%\}\s*$")
+            .expect("valid generation tag regex")
+    });
+    let source = generation_tag_re.replace_all(source, "");
+
     static TOJSON_ENSURE_ASCII_RE: OnceLock<Regex> = OnceLock::new();
     let regex = TOJSON_ENSURE_ASCII_RE.get_or_init(|| {
         Regex::new(
@@ -125,7 +136,7 @@ fn normalize_template_source(source: &str) -> String {
         )
         .expect("valid tojson ensure_ascii regex")
     });
-    regex.replace_all(source, "|${ws}tojson").into_owned()
+    regex.replace_all(&source, "|${ws}tojson").into_owned()
 }
 
 #[derive(Clone, Debug)]

@@ -66,7 +66,7 @@ impl McpServer {
         let mcp_tool = McpTool {
             name: tool.function.name.clone(),
             description: tool.function.description.clone(),
-            input_schema: tool.function.parameters.clone(),
+            input_schema: tool.function.parameters_schema().clone(),
             output_schema: None,
         };
         self.register_tool(mcp_tool, handler);

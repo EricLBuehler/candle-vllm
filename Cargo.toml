@@ -20,6 +20,7 @@ tower-http = { version = "0.6.6", features = ["cors"]}
 anyhow = "1.0.75"
 rand = "0.9.1"
 rayon="1.10.0"
+memmap2 = "0.9"
 hyper = { version = "0.14", features = ["full"] }
 candle-core = { git = "https://github.com/guoqingbao/candle.git", version = "0.8.3", rev = "8ac335c" }
 candle-nn = { git = "https://github.com/guoqingbao/candle.git", version = "0.8.3", rev = "8ac335c" }
@@ -45,7 +46,7 @@ dirs = "5.0.1"
 minijinja = { version = "2.10.2", features = ["builtins", "json"] }
 minijinja-contrib = { version = "2.10.2", features = ["pycompat"] }
 thiserror = "1.0.58"
-attention-rs = { git = "https://github.com/guoqingbao/attention.rs.git", version="0.6.9", rev = "3c258f0" }
+attention-rs = { git = "https://github.com/guoqingbao/attention.rs.git", version="0.6.9", rev = "89dd166" }
 metal = { version = "0.27.0", features = ["mps"], optional = true }
 lazy_static = {version = "1.4.0"}
 interprocess = "2.2.2"
@@ -66,8 +67,8 @@ base64 = "0.22.1"
 bytes = "1.5"
 reqwest = { version = "0.12.24", features = ["blocking", "json", "rustls-tls"]}
 regex = "1.12.2"
-tool-parser = "1.3.1"
-openai-protocol = "1.8.1"
+tool-parser = "1.11.0"
+openai-protocol = "1.18"
 crossbeam = "0.8.4"
 colored = { version = "3.0.0" }
 local-ip-address = "0.6.5"
