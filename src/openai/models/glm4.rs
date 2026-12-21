@@ -180,9 +180,10 @@ impl DecoderLayer {
             input_metadata,
         )?;
         let hidden_states = self.post_self_attn_layernorm.forward(&hidden_states)?;
-        let hidden_states = (residual + hidden_states)?;
-        let residual = &hidden_states;
-        let hidden_states = self.post_attention_layernorm.forward(&hidden_states)?;
+        let (hidden_states, residual_sum) = self
+            .post_attention_layernorm
+            .forward_add(&hidden_states, residual)?;
+        let residual = &residual_sum;
         let hidden_states = self.mlp.forward(&hidden_states)?;
         let hidden_states = self.post_mlp_layernorm.forward(&hidden_states)?;
         residual + hidden_states

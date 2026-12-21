@@ -35,6 +35,13 @@ enum GdnProjection {
     },
 }
 
+struct ProjectedGdnInputs {
+    qkv: Tensor,
+    z: Tensor,
+    b: Tensor,
+    a: Tensor,
+}
+
 pub struct GatedDeltaNet {
     projection: GdnProjection,
     out_proj: TensorParallelRowLinear,
@@ -291,7 +298,7 @@ impl GatedDeltaNet {
         &self,
         mixed_qkvz: &Tensor,
         mixed_ba: &Tensor,
-    ) -> Result<(Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)> {
+    ) -> Result<ProjectedGdnInputs> {
         let seq_len = mixed_qkvz.dim(0)?;
         let qkvz_group_dim =
             self.head_k_dim + self.head_k_dim + self.kv_group_size * self.head_v_dim * 2;
@@ -312,20 +319,18 @@ impl GatedDeltaNet {
         let b = mixed_ba.narrow(2, 0, self.kv_group_size)?;
         let a = mixed_ba.narrow(2, self.kv_group_size, self.kv_group_size)?;
 
-        Ok((
-            query.reshape((seq_len, self.key_dim))?,
-            key.reshape((seq_len, self.key_dim))?,
-            value.reshape((seq_len, self.value_dim))?,
-            z.reshape((seq_len, self.value_dim))?,
-            b.reshape((seq_len, self.num_v_heads))?,
-            a.reshape((seq_len, self.num_v_heads))?,
-        ))
+        let query = query.reshape((seq_len, self.key_dim))?;
+        let key = key.reshape((seq_len, self.key_dim))?;
+        let value = value.reshape((seq_len, self.value_dim))?;
+        Ok(ProjectedGdnInputs {
+            qkv: Tensor::cat(&[&query, &key, &value], 1)?,
+            z: z.reshape((seq_len, self.value_dim))?,
+            b: b.reshape((seq_len, self.num_v_heads))?,
+            a: a.reshape((seq_len, self.num_v_heads))?,
+        })
     }
 
-    fn project_inputs(
-        &self,
-        xs: &Tensor,
-    ) -> Result<(Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)> {
+    fn project_inputs(&self, xs: &Tensor) -> Result<ProjectedGdnInputs> {
         let xs = &if xs.dtype() != self.projection_dtype {
             xs.to_dtype(self.projection_dtype)?
         } else {
@@ -347,17 +352,15 @@ impl GatedDeltaNet {
                 in_proj_a,
             } => {
                 let proj_qkv = in_proj_qkv.forward(xs)?;
-                let q = proj_qkv.narrow(1, 0, self.key_dim)?.contiguous()?;
-                let k = proj_qkv
-                    .narrow(1, self.key_dim, self.key_dim)?
-                    .contiguous()?;
-                let v = proj_qkv
-                    .narrow(1, self.key_dim * 2, self.value_dim)?
-                    .contiguous()?;
                 let z = in_proj_z.forward(xs)?;
                 let b = in_proj_b.forward(xs)?;
                 let a = in_proj_a.forward(xs)?;
-                Ok((q, k, v, z, b, a))
+                Ok(ProjectedGdnInputs {
+                    qkv: proj_qkv,
+                    z,
+                    b,
+                    a,
+                })
             }
             GdnProjection::SplitQkvZaMerged {
                 in_proj_qkv,
@@ -372,16 +375,153 @@ impl GatedDeltaNet {
                         qkv.len()
                     );
                 }
-                let q = qkv[0].clone();
-                let k = qkv[1].clone();
-                let v = qkv[2].clone();
                 // z/b/a are projected from the original hidden states, not q/k/v chunks.
                 let z = in_proj_z.forward(xs)?;
                 let b = in_proj_b.forward(xs)?;
                 let a = in_proj_a.forward(xs)?;
-                Ok((q, k, v, z, b, a))
+                Ok(ProjectedGdnInputs {
+                    qkv: Tensor::cat(&[&qkv[0], &qkv[1], &qkv[2]], 1)?,
+                    z,
+                    b,
+                    a,
+                })
             }
         }
+    }
+
+    fn gdn_gating(&self, a: &Tensor, b: &Tensor) -> Result<(Tensor, Tensor)> {
+        let (a_expanded, b_expanded) = (a.unsqueeze(0)?, b.unsqueeze(0)?);
+        let (g, beta) =
+            gdn::fused_gdn_gating(&self.a_log, &a_expanded, &b_expanded, &self.dt_bias)?;
+        Ok((g.squeeze(0)?, beta.squeeze(0)?))
+    }
+
+    fn finish_gdn_output(
+        &self,
+        output: Tensor,
+        z: &Tensor,
+        original_dtype: DType,
+    ) -> Result<Tensor> {
+        let token_count = output.dim(0)?;
+        let output = output.reshape((token_count, self.value_dim))?;
+        let gated_output = gdn::gated_rmsnorm_silu_mul(
+            &output,
+            z,
+            &self.gdn_norm_weight,
+            self.gdn_norm_bias.as_ref(),
+            self.rms_norm_eps,
+            self.head_v_dim,
+        )?;
+        let out = self
+            .out_proj
+            .forward(&gated_output.to_dtype(self.projection_dtype)?)?;
+        if out.dtype() != original_dtype {
+            out.to_dtype(original_dtype)
+        } else {
+            Ok(out)
+        }
+    }
+
+    fn forward_decode_packed(
+        &self,
+        qkv: Tensor,
+        z: Tensor,
+        b: Tensor,
+        a: Tensor,
+        mamba_cache: &mut MambaCache,
+        seq_slots: &Tensor,
+        original_dtype: DType,
+    ) -> Result<Tensor> {
+        let token_count = qkv.dim(0)?;
+        let d_conv = self.key_dim * 2 + self.value_dim;
+        let conv_out = gdn::causal_conv1d_update_slots(
+            &qkv,
+            &self.conv_weight,
+            self.conv_bias.as_ref(),
+            mamba_cache.conv_state_mut(self.gdn_layer_idx),
+            seq_slots,
+            true,
+        )?;
+        let (q, k) = match (
+            gdn::l2_norm_range(
+                &conv_out,
+                0,
+                self.num_k_heads,
+                d_conv,
+                self.head_k_dim,
+                1e-6,
+            )?,
+            gdn::l2_norm_range(
+                &conv_out,
+                self.key_dim,
+                self.num_k_heads,
+                d_conv,
+                self.head_k_dim,
+                1e-6,
+            )?,
+        ) {
+            (Some(q), Some(k)) => (q, k),
+            _ => {
+                let q = conv_out
+                    .narrow(1, 0, self.key_dim)?
+                    .contiguous()?
+                    .reshape((token_count, self.num_k_heads, self.head_k_dim))?;
+                let k = conv_out
+                    .narrow(1, self.key_dim, self.key_dim)?
+                    .contiguous()?
+                    .reshape((token_count, self.num_k_heads, self.head_k_dim))?;
+                let v = conv_out
+                    .narrow(1, self.key_dim * 2, self.value_dim)?
+                    .contiguous()?
+                    .reshape((token_count, self.num_v_heads, self.head_v_dim))?;
+                let q = gdn::l2_norm_last_dim(&q, 1e-6)?;
+                let k = gdn::l2_norm_last_dim(&k, 1e-6)?;
+                let (g, beta) = self.gdn_gating(&a, &b)?;
+                let output = gdn::gated_delta_rule_decode_slots_gqa(
+                    &q,
+                    &k,
+                    &v,
+                    &g,
+                    &beta,
+                    mamba_cache.recurrent_state_mut(self.gdn_layer_idx),
+                    seq_slots,
+                    self.scale as f32,
+                )?;
+                return self.finish_gdn_output(output, &z, original_dtype);
+            }
+        };
+        let (g, beta) = self.gdn_gating(&a, &b)?;
+        let output = match gdn::gated_delta_rule_decode_slots_gqa_strided_v(
+            &q,
+            &k,
+            &conv_out,
+            self.key_dim * 2,
+            d_conv,
+            &g,
+            &beta,
+            mamba_cache.recurrent_state_mut(self.gdn_layer_idx),
+            seq_slots,
+            self.scale as f32,
+        )? {
+            Some(output) => output,
+            None => {
+                let v = conv_out
+                    .narrow(1, self.key_dim * 2, self.value_dim)?
+                    .contiguous()?
+                    .reshape((token_count, self.num_v_heads, self.head_v_dim))?;
+                gdn::gated_delta_rule_decode_slots_gqa(
+                    &q,
+                    &k,
+                    &v,
+                    &g,
+                    &beta,
+                    mamba_cache.recurrent_state_mut(self.gdn_layer_idx),
+                    seq_slots,
+                    self.scale as f32,
+                )?
+            }
+        };
+        self.finish_gdn_output(output, &z, original_dtype)
     }
 
     pub fn new(
@@ -572,21 +712,30 @@ impl GatedDeltaNet {
         let (token_count, _hidden) = xs.dims2()?;
         let is_prefill = input_metadata.is_prefill;
 
-        let (q, k, v, z, b, a) = self.project_inputs(xs)?;
+        let ProjectedGdnInputs { qkv, z, b, a } = self.project_inputs(xs)?;
 
-        let (q, k, v, z, b, a) = if q.dtype() != self.kernel_dtype {
+        let (qkv, z, b, a) = if qkv.dtype() != self.kernel_dtype {
             (
-                q.to_dtype(self.kernel_dtype)?,
-                k.to_dtype(self.kernel_dtype)?,
-                v.to_dtype(self.kernel_dtype)?,
+                qkv.to_dtype(self.kernel_dtype)?,
                 z.to_dtype(self.kernel_dtype)?,
                 b.to_dtype(self.kernel_dtype)?,
                 a.to_dtype(self.kernel_dtype)?,
             )
         } else {
-            (q, k, v, z, b, a)
+            (qkv, z, b, a)
         };
-        let mixed_qkv = Tensor::cat(&[&q, &k, &v], 1)?;
+        if !is_prefill && !input_metadata.is_mtp_verify {
+            return self.forward_decode_packed(
+                qkv,
+                z,
+                b,
+                a,
+                mamba_cache,
+                seq_slots,
+                original_dtype,
+            );
+        }
+        let mixed_qkv = qkv;
 
         let (kv_conv, prefill_conv_state) = if is_prefill {
             let mut conv_state = mamba_cache.get_batch_conv_state(self.gdn_layer_idx, seq_slots)?;
@@ -648,10 +797,7 @@ impl GatedDeltaNet {
         let v_conv = kv_conv.narrow(1, self.key_dim * 2, self.value_dim)?;
 
         // Fused GDN gating
-        let (a_expanded, b_expanded) = (a.unsqueeze(0)?, b.unsqueeze(0)?); // [1, seq_len, num_heads]
-        let (g, beta) =
-            gdn::fused_gdn_gating(&self.a_log, &a_expanded, &b_expanded, &self.dt_bias)?;
-        let (g, beta) = (g.squeeze(0)?, beta.squeeze(0)?);
+        let (g, beta) = self.gdn_gating(&a, &b)?;
 
         let q = q_conv.reshape((token_count, self.num_k_heads, self.head_k_dim))?;
         let k = k_conv.reshape((token_count, self.num_k_heads, self.head_k_dim))?;
@@ -680,8 +826,18 @@ impl GatedDeltaNet {
             } else {
                 None
             };
+            #[cfg(feature = "cuda")]
+            let sm90_device = match xs.device() {
+                candle_core::Device::Cuda(dev) => {
+                    attention_rs::cuda_utils::sm_version(dev) == Some(90)
+                }
+                _ => false,
+            };
+            #[cfg(not(feature = "cuda"))]
+            let sm90_device = false;
             let try_flashinfer = self.num_k_heads != self.num_v_heads
                 && !input_metadata.is_mtp_verify
+                && sm90_device
                 && crate::openai::utils::sm90_lower_precision_gdn_prefill();
             let flashinfer_result = if try_flashinfer {
                 #[cfg(all(feature = "cuda", feature = "flashinfer"))]
@@ -757,27 +913,7 @@ impl GatedDeltaNet {
             )?
         };
 
-        // output: [seq_len, num_v_heads, head_v_dim] -> [seq_len, value_dim]
-        let output = output.reshape((token_count, self.value_dim))?;
-
-        // Gated RMSNorm: norm(output) * silu(z) via fused kernel
-        let gated_output = gdn::gated_rmsnorm_silu_mul(
-            &output,
-            &z,
-            &self.gdn_norm_weight,
-            self.gdn_norm_bias.as_ref(),
-            self.rms_norm_eps,
-            self.head_v_dim,
-        )?;
-
-        let out = self
-            .out_proj
-            .forward(&gated_output.to_dtype(self.projection_dtype)?)?;
-        if out.dtype() != original_dtype {
-            out.to_dtype(original_dtype)
-        } else {
-            Ok(out)
-        }
+        self.finish_gdn_output(output, &z, original_dtype)
     }
 
     pub fn rollback_mtp_verify(

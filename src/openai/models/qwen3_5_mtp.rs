@@ -249,12 +249,10 @@ impl Qwen3_5MtpDecoderLayer {
     ) -> Result<Tensor> {
         let residual = xs;
         let xs = self.input_layernorm.forward(xs)?;
-        let xs = (self
+        let attn = self
             .attn
-            .forward_single_token_no_cache(&xs, rotary_emb, positions)?
-            + residual)?;
-        let residual = &xs;
-        let xs = self.post_attention_layernorm.forward(&xs)?;
+            .forward_single_token_no_cache(&xs, rotary_emb, positions)?;
+        let (xs, residual) = self.post_attention_layernorm.forward_add(&attn, residual)?;
         residual + self.mlp.forward(&xs)?
     }
 }

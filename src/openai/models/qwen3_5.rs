@@ -142,12 +142,8 @@ impl DecoderLayer {
                 gdn.forward(&xs, mamba_cache, input_metadata, seq_slots)?
             }
         };
-        let xs = (xs + residual)?;
-        let residual = &xs;
-        let xs = self
-            .post_attention_layernorm
-            .forward(&xs)?
-            .apply(&self.mlp)?;
+        let (xs, residual) = self.post_attention_layernorm.forward_add(&xs, residual)?;
+        let xs = xs.apply(&self.mlp)?;
         residual + xs
     }
 }
