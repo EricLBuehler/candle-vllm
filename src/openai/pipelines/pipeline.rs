@@ -49,6 +49,7 @@ use crate::{
             qwen3_5_moe::Qwen3_5MoE,
             qwen3_5_mtp::Qwen3_5MtpHead,
             qwen3_moe::Qwen3MoE,
+            qwen4::Qwen4ForCausalLM,
             qwen3_vl::{Qwen3TextModel, Qwen3VLForConditionalGeneration},
             stable_lm::StableLM,
             yi::Yi,
@@ -86,6 +87,7 @@ pub enum LLMModel {
     Qwen3MoE(Arc<Qwen3MoE>),
     Qwen3_5(Arc<Qwen3_5>),
     Qwen3_5MoE(Arc<Qwen3_5MoE>),
+    Qwen4(Arc<Qwen4ForCausalLM>),
     Qwen3VL(Arc<Qwen3VLForConditionalGeneration>),
     Gemma(Arc<Gemma>),
     Gemma3(Arc<Gemma3>),
@@ -117,6 +119,7 @@ fn tool_model_type_for(model: &LLMModel) -> ToolModelType {
         LLMModel::LLaMa4(_) => ToolModelType::LLaMa4,
         LLMModel::Qwen(_)
         | LLMModel::Qwen3_5(_)
+        | LLMModel::Qwen4(_)
         | LLMModel::Qwen3VL(_)
         | LLMModel::QWenGGUF(_)
         | LLMModel::QWen3_5GGUF(_) => ToolModelType::Qwen3,
@@ -141,6 +144,46 @@ fn tool_model_type_for(model: &LLMModel) -> ToolModelType {
         LLMModel::Phi4(_) => ToolModelType::Phi4,
     }
 }
+
+// xInfer uses this Qwen fallback when a checkpoint only provides a custom
+// Python tokenizer. Keep the serving template independent of the HF
+// `tokenizer-compat` template, whose extended statements are unsupported by
+// Minijinja and whose docs describe it as approximate compatibility only.
+const QWEN4_FALLBACK_CHAT_TEMPLATE: &str = r#"
+{%- for message in messages %}
+{%- if message.content is string %}
+{%- set content = message.content %}
+{%- else %}
+{%- set content = '' %}
+{%- endif %}
+{%- if message.role == "system" or message.role == "user" %}
+{{- '<|im_start|>' + message.role + '\n' + content + '<|im_end|>\n' }}
+{%- elif message.role == "assistant" %}
+{%- set reasoning_content = '' %}
+{%- if message.reasoning_content is string %}
+{%- set reasoning_content = message.reasoning_content %}
+{%- elif '</think>' in content %}
+{%- set reasoning_content = content.split('</think>')[0].rstrip('\n').split('<think>')[-1].lstrip('\n') %}
+{%- set content = content.split('</think>')[-1].lstrip('\n') %}
+{%- endif %}
+{%- if reasoning_content %}
+{{- '<|im_start|>' + message.role + '\n<think>\n' + reasoning_content.strip('\n') + '\n</think>\n\n' + content.lstrip('\n') + '<|im_end|>\n' }}
+{%- else %}
+{{- '<|im_start|>' + message.role + '\n' + content + '<|im_end|>\n' }}
+{%- endif %}
+{%- elif message.role == "tool" %}
+{{- '<|im_start|>user\n<tool_response>\n' + content + '\n</tool_response><|im_end|>\n' }}
+{%- endif %}
+{%- endfor %}
+{%- if add_generation_prompt %}
+{{- '<|im_start|>assistant\n' }}
+{%- if enable_thinking is defined and enable_thinking is false %}
+{{- '<think>\n\n</think>\n\n' }}
+{%- else %}
+{{- '<think>\n' }}
+{%- endif %}
+{%- endif %}
+"#;
 
 /// top-p, multinomial, and argmax sampling are implemented. Beam search is not implemented.
 pub struct DefaultPipeline {
@@ -1237,6 +1280,11 @@ impl DefaultLoader {
                 "Qwen3_5ForCausalLM" | "Qwen3_5ForConditionalGeneration" => {
                     Qwen3_5::load_config(&cfile, isq.clone())?
                 }
+                "Qwen4ExpForCausalLM" | "Qwen4ExpForConditionalGeneration"
+                | "Qwen4ForCausalLM" | "Qwen4ForConditionalGeneration"
+                | "Qwen4MoeForCausalLM" | "Qwen4MoeForConditionalGeneration" => {
+                    Qwen4ForCausalLM::load_config(&cfile, isq.clone())?
+                }
                 "Qwen2MoeForCausalLM"
                 | "Qwen3MoeForCausalLM"
                 | "Qwen3VLMoeForConditionalGeneration" => {
@@ -1353,7 +1401,8 @@ impl DefaultLoader {
                 .max(1)
                 .saturating_mul(speculative_tokens.saturating_add(1));
 
-            info!("Model {:?}", config);
+            // Raw JSON duplicates the parsed fields and includes the full quantization skip list.
+            info!("Model {:?}", Config { extra_config_json: None, ..config.clone() });
 
             info!("Loading {} model.", arch);
             let handle = progress_worker(
@@ -1550,6 +1599,20 @@ impl DefaultLoader {
                             )),
                             SeparatorStyle::Qwen,
                         ),
+                        "Qwen4ExpForCausalLM" | "Qwen4ExpForConditionalGeneration"
+                        | "Qwen4ForCausalLM" | "Qwen4ForConditionalGeneration"
+                        | "Qwen4MoeForCausalLM" | "Qwen4MoeForConditionalGeneration" => {
+                            let weight_files = paths.clone();
+                            (
+                                LLMModel::Qwen4(Arc::new(Qwen4ForCausalLM::new_with_prefix_and_weights(
+                                    &vb, comm, &config, dtype, true, &device, Arc::clone(&reporter),
+                                    None, &weight_files,
+                                ).map_err(|e| candle_core::Error::msg(format!(
+                                    "Failed to load Qwen4 model for arch {} on rank {}: {}", arch, rank, e
+                                )))?)),
+                                SeparatorStyle::Qwen,
+                            )
+                        }
                         "Qwen3_5ForCausalLM" => (
                             LLMModel::Qwen3_5(Arc::new(
                                 Qwen3_5::new_with_mtp(
@@ -1905,7 +1968,27 @@ impl DefaultLoader {
                         None,
                     )
                 };
-                let tokenizer_file = paths.get_tokenizer_filename();
+                let tokenizer_file = {
+                    let tokenizer_file = paths.get_tokenizer_filename();
+                    if Path::exists(&tokenizer_file) {
+                        tokenizer_file
+                    } else {
+                        // Some model repositories ship a custom tokenizer at the
+                        // root and a standard Transformers-compatible tokenizer in
+                        // `tokenizer-compat/` for runtimes that cannot load custom
+                        // Python tokenizers (for example Qwen4).
+                        let compat_tokenizer = tokenizer_file
+                            .parent()
+                            .unwrap_or_else(|| Path::new(""))
+                            .join("tokenizer-compat")
+                            .join("tokenizer.json");
+                        if Path::exists(&compat_tokenizer) {
+                            compat_tokenizer
+                        } else {
+                            tokenizer_file
+                        }
+                    }
+                };
                 let (tokenizer, chat_template, bos_token, eos_token): (
                     Tokenizer,
                     Option<String>,
@@ -1917,7 +2000,18 @@ impl DefaultLoader {
                     let _ = tokenizer.with_truncation(None);
                     let _ = tokenizer.with_padding(None);
 
-                    let tokenizer_cfg_file = paths.get_tokenizer_config_filename();
+                    let tokenizer_cfg_file = if tokenizer_file
+                        .parent()
+                        .and_then(Path::file_name)
+                        .is_some_and(|name| name == "tokenizer-compat")
+                    {
+                        tokenizer_file
+                            .parent()
+                            .unwrap_or_else(|| Path::new(""))
+                            .join("tokenizer_config.json")
+                    } else {
+                        paths.get_tokenizer_config_filename()
+                    };
                     let (mut chat_template, bos, eos) = if Path::exists(&tokenizer_cfg_file) {
                         let tokenizer_cfg: Option<String> =
                             std::fs::read_to_string(tokenizer_cfg_file).ok();
@@ -1932,7 +2026,10 @@ impl DefaultLoader {
                         (None, None, None)
                     };
 
-                    if chat_template.is_none() {
+                    let is_qwen4 = matches!(&model, LLMModel::Qwen4(_));
+                    if is_qwen4 {
+                        chat_template = Some(QWEN4_FALLBACK_CHAT_TEMPLATE.to_string());
+                    } else if chat_template.is_none() {
                         if let Some(tokenizer_dir) = tokenizer_file.parent() {
                             let chat_template_jinja = tokenizer_dir.join("chat_template.jinja");
                             let chat_template_json = tokenizer_dir.join("chat_template.json");
@@ -2334,6 +2431,14 @@ impl DefaultPipeline {
                 self.capturer.is_captured(input_batch)
             };
             if can_replay {
+                if let LLMModel::Qwen4(model) = &self.model {
+                    let token_ids = input_tokens.to_vec1::<u32>()?;
+                    let positions = input_positions.to_vec1::<i64>()?;
+                    let sequence_ids = input_metadata.sequence_ids.as_ref().ok_or_else(|| {
+                        candle_core::Error::Msg("Qwen4 graph replay requires sequence ids".into())
+                    })?;
+                    model.prepare_graph_ple_inputs(&token_ids, &positions, sequence_ids)?;
+                }
                 return match &self.model {
                     LLMModel::Qwen3_5(model) => {
                         let _guard = model.lock_mamba_cache_for_graph();
@@ -2344,6 +2449,10 @@ impl DefaultPipeline {
                         let _guard = model.lock_mamba_cache_for_graph();
                         self.capturer
                             .replay(&input_tokens, &input_positions, &input_metadata)
+                    }
+                    LLMModel::Qwen4(model) => {
+                        let _guard = model.lock_mamba_cache_for_graph();
+                        self.capturer.replay(&input_tokens, &input_positions, &input_metadata)
                     }
                     LLMModel::Qwen3VL(model) => {
                         if let Some(_guard) = model.lock_mamba_cache_for_graph() {
@@ -2393,6 +2502,7 @@ impl DefaultPipeline {
             LLMModel::Qwen3_5(qwen) => {
                 qwen.forward(&input_tokens, input_positions, kv_cache, input_metadata)
             }
+            LLMModel::Qwen4(qwen) => qwen.forward(&input_tokens, input_positions, kv_cache, input_metadata),
             LLMModel::Qwen3_5MoE(qwen) => {
                 qwen.forward(&input_tokens, input_positions, kv_cache, input_metadata)
             }
@@ -2789,6 +2899,7 @@ impl DefaultPipeline {
             LLMModel::Qwen3_5(qwen3_5) => {
                 qwen3_5.forward_embedding(&input_tokens, input_positions, kv_cache, input_metadata)
             }
+            LLMModel::Qwen4(qwen4) => qwen4.forward_embedding(&input_tokens, input_positions, kv_cache, input_metadata),
             LLMModel::Qwen3_5MoE(qwen3_5_moe) => qwen3_5_moe.forward_embedding(
                 &input_tokens,
                 input_positions,
@@ -3131,6 +3242,7 @@ impl DefaultPipeline {
             LLMModel::Qwen(qwen) => qwen.get_config().clone(),
             LLMModel::Qwen3MoE(qwen) => qwen.get_config().clone(),
             LLMModel::Qwen3_5(qwen) => qwen.get_config().clone(),
+            LLMModel::Qwen4(qwen) => qwen.get_config().clone(),
             LLMModel::Qwen3_5MoE(qwen) => qwen.get_config().clone(),
             LLMModel::Qwen3VL(qwen) => qwen.get_config().clone(),
             LLMModel::Gemma(gemma) => gemma.get_config().clone(),
@@ -3177,6 +3289,7 @@ impl DefaultPipeline {
     pub fn release_sequence_state(&self, sequence_id: usize) {
         match &self.model {
             LLMModel::Qwen3_5(model) => model.release_sequence_state(sequence_id),
+            LLMModel::Qwen4(model) => model.release_sequence_state(sequence_id),
             LLMModel::Qwen3_5MoE(model) => model.release_sequence_state(sequence_id),
             LLMModel::Qwen3VL(model) => model.release_sequence_state(sequence_id),
             LLMModel::QWen3_5GGUF(model) => model.release_sequence_state(sequence_id),
@@ -3188,6 +3301,7 @@ impl DefaultPipeline {
     pub fn ensure_mamba_slots_for_sequences(&self, sequence_ids: &[usize]) -> Result<Vec<usize>> {
         match &self.model {
             LLMModel::Qwen3_5(model) => model.ensure_mamba_slots_for_sequences(sequence_ids),
+            LLMModel::Qwen4(model) => model.ensure_mamba_slots_for_sequences(sequence_ids),
             LLMModel::Qwen3_5MoE(model) => model.ensure_mamba_slots_for_sequences(sequence_ids),
             LLMModel::Qwen3VL(model) => model.ensure_mamba_slots_for_sequences(sequence_ids),
             LLMModel::QWen3_5GGUF(model) => model.ensure_mamba_slots_for_sequences(sequence_ids),
@@ -3199,6 +3313,7 @@ impl DefaultPipeline {
     pub fn get_mamba_slots_for_sequences(&self, sequence_ids: &[usize]) -> Result<Vec<usize>> {
         match &self.model {
             LLMModel::Qwen3_5(model) => model.get_mamba_slots_for_sequences(sequence_ids),
+            LLMModel::Qwen4(model) => model.get_mamba_slots_for_sequences(sequence_ids),
             LLMModel::Qwen3_5MoE(model) => model.get_mamba_slots_for_sequences(sequence_ids),
             LLMModel::Qwen3VL(model) => model.get_mamba_slots_for_sequences(sequence_ids),
             LLMModel::QWen3_5GGUF(model) => model.get_mamba_slots_for_sequences(sequence_ids),
@@ -3210,6 +3325,7 @@ impl DefaultPipeline {
     pub fn has_mamba_slot_for_sequence(&self, sequence_id: usize) -> bool {
         match &self.model {
             LLMModel::Qwen3_5(model) => model.has_mamba_slot_for_sequence(sequence_id),
+            LLMModel::Qwen4(model) => model.has_mamba_slot_for_sequence(sequence_id),
             LLMModel::Qwen3_5MoE(model) => model.has_mamba_slot_for_sequence(sequence_id),
             LLMModel::Qwen3VL(model) => model.has_mamba_slot_for_sequence(sequence_id),
             LLMModel::QWen3_5GGUF(model) => model.has_mamba_slot_for_sequence(sequence_id),
@@ -3221,6 +3337,7 @@ impl DefaultPipeline {
     pub fn preallocate_mamba_cache(&self, max_num_seqs: usize) -> Result<()> {
         match &self.model {
             LLMModel::Qwen3_5(model) => model.preallocate_mamba_cache(max_num_seqs),
+            LLMModel::Qwen4(model) => model.preallocate_mamba_cache(max_num_seqs),
             LLMModel::Qwen3_5MoE(model) => model.preallocate_mamba_cache(max_num_seqs),
             LLMModel::Qwen3VL(model) => model.preallocate_mamba_cache(max_num_seqs),
             LLMModel::QWen3_5GGUF(model) => model.preallocate_mamba_cache(max_num_seqs),
@@ -3232,6 +3349,7 @@ impl DefaultPipeline {
     pub fn set_mamba_prefix_cache_capacity(&self, capacity: usize) {
         match &self.model {
             LLMModel::Qwen3_5(model) => model.set_mamba_prefix_cache_capacity(capacity),
+            LLMModel::Qwen4(model) => model.set_mamba_prefix_cache_capacity(capacity),
             LLMModel::Qwen3_5MoE(model) => model.set_mamba_prefix_cache_capacity(capacity),
             LLMModel::Qwen3VL(model) => model.set_mamba_prefix_cache_capacity(capacity),
             LLMModel::QWen3_5GGUF(model) => model.set_mamba_prefix_cache_capacity(capacity),
@@ -3259,6 +3377,7 @@ impl DefaultPipeline {
     ) -> Result<bool> {
         match &self.model {
             LLMModel::Qwen3_5(model) => model.capture_mamba_prefix_state(seq_id, hash, preserve),
+            LLMModel::Qwen4(model) => model.capture_mamba_prefix_state(seq_id, hash, preserve),
             LLMModel::Qwen3_5MoE(model) => model.capture_mamba_prefix_state(seq_id, hash, preserve),
             LLMModel::Qwen3VL(model) => model.capture_mamba_prefix_state(seq_id, hash, preserve),
             LLMModel::QWen3_5GGUF(model) => {
@@ -3274,6 +3393,7 @@ impl DefaultPipeline {
     pub fn has_mamba_prefix_state(&self, hash: u64) -> Result<bool> {
         match &self.model {
             LLMModel::Qwen3_5(model) => Ok(model.has_mamba_prefix_state(hash)),
+            LLMModel::Qwen4(model) => Ok(model.has_mamba_prefix_state(hash)),
             LLMModel::Qwen3_5MoE(model) => Ok(model.has_mamba_prefix_state(hash)),
             LLMModel::Qwen3VL(model) => Ok(model.has_mamba_prefix_state(hash)),
             LLMModel::QWen3_5GGUF(model) => Ok(model.has_mamba_prefix_state(hash)),
@@ -3285,6 +3405,7 @@ impl DefaultPipeline {
     pub fn restore_mamba_prefix_state(&self, seq_id: usize, hash: u64) -> Result<bool> {
         match &self.model {
             LLMModel::Qwen3_5(model) => model.restore_mamba_prefix_state(seq_id, hash),
+            LLMModel::Qwen4(model) => model.restore_mamba_prefix_state(seq_id, hash),
             LLMModel::Qwen3_5MoE(model) => model.restore_mamba_prefix_state(seq_id, hash),
             LLMModel::Qwen3VL(model) => model.restore_mamba_prefix_state(seq_id, hash),
             LLMModel::QWen3_5GGUF(model) => model.restore_mamba_prefix_state(seq_id, hash),
@@ -3320,6 +3441,7 @@ impl DefaultPipeline {
                 }
                 match &self.model {
                     LLMModel::Qwen3_5(model) => model.reset_mamba_cache()?,
+                    LLMModel::Qwen4(model) => model.reset_mamba_cache()?,
                     LLMModel::Qwen3_5MoE(model) => model.reset_mamba_cache()?,
                     LLMModel::Qwen3VL(model) => model.reset_mamba_cache()?,
                     LLMModel::QWen3_5GGUF(model) => model.reset_mamba_cache()?,

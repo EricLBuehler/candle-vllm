@@ -63,6 +63,8 @@ pub struct GatedDeltaNet {
     scale: f64,
     kernel_dtype: DType,
     projection_dtype: DType,
+    /// GDN output gate activation: Qwen3.5 uses SiLU; Qwen4 uses sigmoid.
+    gate_sigmoid: bool,
     conv_mtp_state: Option<Tensor>,
     recurrent_mtp_state: Option<Tensor>,
 }
@@ -404,14 +406,25 @@ impl GatedDeltaNet {
     ) -> Result<Tensor> {
         let token_count = output.dim(0)?;
         let output = output.reshape((token_count, self.value_dim))?;
-        let gated_output = gdn::gated_rmsnorm_silu_mul(
-            &output,
-            z,
-            &self.gdn_norm_weight,
-            self.gdn_norm_bias.as_ref(),
-            self.rms_norm_eps,
-            self.head_v_dim,
-        )?;
+        let gated_output = if self.gate_sigmoid {
+            gdn::gated_rmsnorm_sigmoid_mul(
+                &output,
+                z,
+                &self.gdn_norm_weight,
+                self.gdn_norm_bias.as_ref(),
+                self.rms_norm_eps,
+                self.head_v_dim,
+            )?
+        } else {
+            gdn::gated_rmsnorm_silu_mul(
+                &output,
+                z,
+                &self.gdn_norm_weight,
+                self.gdn_norm_bias.as_ref(),
+                self.rms_norm_eps,
+                self.head_v_dim,
+            )?
+        };
         let out = self
             .out_proj
             .forward(&gated_output.to_dtype(self.projection_dtype)?)?;
@@ -692,6 +705,7 @@ impl GatedDeltaNet {
             scale,
             kernel_dtype,
             projection_dtype,
+            gate_sigmoid: hybrid.gate_sigmoid,
             conv_mtp_state,
             recurrent_mtp_state,
         })

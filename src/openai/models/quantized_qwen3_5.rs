@@ -771,6 +771,7 @@ pub fn parse_gguf_hybrid_config(
     };
 
     Qwen3HybridConfig {
+        gate_sigmoid: false,
         layer_types,
         conv_kernel_size,
         num_v_heads,

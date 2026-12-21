@@ -82,6 +82,26 @@ macro_rules! graph_model_wrapper {
                 let boxed_closure: Box<ModelFn> = Box::new(closure);
                 CudaGraphWrapper::new(boxed_closure, $device.as_cuda_device()?.clone().into())
             },
+            // Qwen4 PLE must use its graph-safe prepared input buffers during
+            // capture and replay. The regular forward path performs host-side
+            // lookups that invalidate CUDA stream capture.
+            LLMModel::Qwen4(m) => {
+                let model_arc = Arc::clone(&m);
+                let closure = move |input_ids: &Tensor,
+                                    positions: &Tensor,
+                                    kv_caches: Option<&Vec<(Tensor, Tensor)>>,
+                                    input_metadata: &InputMetadata| {
+                    model_arc.forward_graph(
+                        input_ids,
+                        positions,
+                        kv_caches,
+                        input_metadata,
+                        false,
+                    )
+                };
+                let boxed_closure: Box<ModelFn> = Box::new(closure);
+                CudaGraphWrapper::new(boxed_closure, $device.as_cuda_device()?.clone().into())
+            },
             $(
                 LLMModel::$variant(m) => {
                     let model_arc = Arc::clone(&m);

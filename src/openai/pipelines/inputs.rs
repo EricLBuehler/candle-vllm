@@ -26,6 +26,15 @@ impl LLMEngine {
         groups: &VecDeque<Arc<SequenceGroup>>,
         device: &Device,
     ) -> Result<Tensor> {
+        Ok(self.prepare_prefill_tables(groups, device, false)?.0)
+    }
+
+    fn prepare_prefill_tables(
+        &self,
+        groups: &VecDeque<Arc<SequenceGroup>>,
+        device: &Device,
+        keep_host_tables: bool,
+    ) -> Result<(Tensor, Option<Vec<Vec<u32>>>)> {
         let mut ordered_sequences = Vec::<Arc<Sequence>>::new();
         for group in groups {
             ordered_sequences.extend(Self::ordered_group_sequences(group));
@@ -44,6 +53,7 @@ impl LLMEngine {
                 max_len = len;
             }
         }
+        let mut host_tables = keep_host_tables.then(|| Vec::with_capacity(ordered_sequences.len()));
         let mut flat: Vec<u32> = Vec::with_capacity(ordered_sequences.len() * max_len);
 
         for seq in &ordered_sequences {
@@ -59,9 +69,15 @@ impl LLMEngine {
                 .collect::<Vec<_>>();
             flat.extend_from_slice(bt.as_slice());
             flat.extend(std::iter::repeat(0).take(max_len - bt.len()));
+            if let Some(tables) = &mut host_tables {
+                tables.push(bt);
+            }
         }
 
-        Tensor::from_vec(flat, (ordered_sequences.len(), max_len), device)
+        Ok((
+            Tensor::from_vec(flat, (ordered_sequences.len(), max_len), device)?,
+            host_tables,
+        ))
     }
 
     pub fn prepare_mamba_slot_mapping(
@@ -220,8 +236,16 @@ impl LLMEngine {
         let slot_mapping = Tensor::from_vec(slot_mapping, (s_len,), device)?;
 
         let len = context_lens.len();
+        // The QSA prefill selector gathers compressed groups by physical page ID.
+        let qsa = self.config.architectures.as_ref().is_some_and(|archs| {
+            archs
+                .iter()
+                .any(|arch| crate::openai::models::qwen4::is_qwen4_arch_name(arch))
+        });
+        let context_lens_host = qsa.then(|| context_lens.clone());
         let context_lens = Some(Tensor::from_vec(context_lens, len, device)?);
-        let block_tables = Some(self.prepare_block_tables(groups, device)?);
+        let (block_tables, block_tables_host) = self.prepare_prefill_tables(groups, device, qsa)?;
+        let block_tables = Some(block_tables);
         let cu_seqlens_q_vec = cu_seqlens_q.clone();
         let cu_seqlens_q = Tensor::from_vec(cu_seqlens_q, (q_len,), device)?;
         let cu_seqlens_k = Tensor::from_vec(cu_seqlens_k, (k_len,), device)?;
@@ -355,8 +379,8 @@ impl LLMEngine {
             mamba_slot_mapping,
             slot_mapping,
             block_tables,
-            block_tables_host: None,
-            context_lens_host: None,
+            block_tables_host,
+            context_lens_host,
             context_lens,
             cu_seqlens_q: Some(cu_seqlens_q),
             cu_seqlens_k: Some(cu_seqlens_k),
@@ -440,7 +464,7 @@ impl LLMEngine {
         let positions = Tensor::from_vec(positions, (length,), device)?;
         let slot_mapping = Tensor::from_vec(slot_mapping, (length,), device)?;
 
-        let max_context_len = context_lens.clone().into_iter().max().unwrap();
+        let max_context_len = *context_lens.iter().max().unwrap();
         let context_lens = Tensor::from_vec(context_lens, (length,), device)?;
 
         let max_block_table_len = block_tables.iter().map(|x| x.len()).max().unwrap();

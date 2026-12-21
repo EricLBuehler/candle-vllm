@@ -81,29 +81,27 @@ candle-vllm --d 0,1 --m /home/data/Qwen3.5-35B-A3B-GGUF/ --ui-server
 
 ## 📈 性能
 
-> 单请求解码速度（输入 4k，输出 1k，`Hopper` 80G）
+> 不同模型、权重格式和 GPU 下的解码速度参考。
 
-| # | 模型 | BF16（解码速度 / 单请求） | 量化 |
-|---|---|---|---|
-| 1 | **LLAMA** | 119 tks/s (8B) | 163 tks/s (8B, Q4K), 171 tks/s (8B, **Marlin**) |
-| 2 | **Mistral** | 122 tks/s (7B) | 181 tks/s (7B, Q4K), 190 tks/s (7B, **Marlin**) |
-| 3 | **Phi3/Phi4** | 153 tks/s (3.8B) | 196 tks/s (3.8B, Q4K) |
-| 4 | **QWen2/Qwen3 Dense** | 127 tks/s (8B) | 154 tks/s **(8B, Q4K)** |
-| 5 | **QWen3 MoE** | 102 tks/s **(30B)** | 124 tks/s **(30B, Q4K)** |
-| 6 | **QWen3-Next MoE** | 80 tks/s **(80B, BF16, tp=2)** | 89 tks/s **(AWQ, tp=1)** |
-| 7 | **QWen3.5/3.6/3.8 Dense** | 36 tks/s **(27B, BF16)** | 49/58 tks/s **(27B, Q4K / FP8)** |
-| 8 | **QWen3.5/3.6 MoE** | 90 tks/s **(35B)** | 118 tks/s **(35B, FP8)** |
-| 9 | **Yi** | 168 tks/s (6B) | 199 tks/s (6B, Q4K) |
-| 10 | **StableLM** | 251 tks/s (3B) | - |
-| 11 | **Gemma-2/Gemma-3** | 103 tks/s (9B) | 130 tks/s (9B, **Marlin**) |
-| 12 | **DeepSeek V2/V3/V3.2/R1** | TBD | ~20 tks **(AWQ 671B, tp=8, offloading)** |
-| 13 | **QwQ-32B** | 51 tks/s **(32B, tp=2)** | 70 tks/s **(32B, Q4K)** |
-| 14 | **GLM4** | 96 tks/s **(9B)** | 139 tks/s **(9B, Q4K)** |
-| 15 | **GLM4.7 Flash** | TBD | 82 tks/s **(31B, Software NVFP4)** |
-| 16 | **LLama4** | TBD | 47 tks/s **(107B, Software NVFP4)** |
-| 17 | **Gemma4** | (26B) 83 tks/s | 82 tks/s **(26B, Software NVFP4)** |
-| 18 | **MiniMax-M2.5/M2.7** | TBD | 72 tks/s **(229B, Software NVFP4, TP=2)** |
-| 19 | **GLM-5.2** | TBD | 支持 **(FP8, tp=8)** |
+| 模型 | 格式 | 参数规模 | 硬件 | 解码速度 |
+|---|---|---:|---|---:|
+| Ministral-3-3B（多模态） | ISQ（BF16→Q4K） | 3B | A100 | **193.67 tok/s** |
+| Qwen3-VL-8B-Instruct（多模态） | Q8_0 | 8B | A100 | **112.51 tok/s** |
+| Llama-3.1-8B | ISQ（BF16→Q4K） | 8B | A100 | **133.10 tok/s** |
+| DeepSeek-R1-0528-Qwen3-8B | Q4_K_M | 8B | A100 | **161.60 tok/s** |
+| GLM-4-9B-0414 | Q4_K_M | 9B | A100 | **92.10 tok/s** |
+| QwQ-32B | Q4_K_M | 32B | A100 | **55.65 tok/s** |
+| Qwen3-30B-A3B | NVFP4 | 30B MoE | RTX 5090 | **197.29 tok/s** |
+| Qwen3-30B-A3B | NVFP4（软件 FP4） | 30B MoE | V100 | **72.86 tok/s** |
+| Qwen3-Next-80B | AWQ | 80B MoE | Hopper | **90 tok/s** |
+| Qwen3.5/3.6/3.8-27B | Q4_K_M / IQ4（GGUF） | 27B Dense | 未注明 | **61.9 tok/s** |
+| Qwen3.5/3.6/3.8-27B | FP8 | 27B Dense | Hopper | **52.2 tok/s** |
+| Qwen3.6-35B-A3B | FP8 | 35B MoE | Hopper | **120 tok/s** |
+| Qwen4-35B-A3B-FP8 | FP8 MoE + FP8 PLE（主机 RAM） | 35B（激活 3B） | 未注明 | **71.59 tok/s** |
+| GLM4.7 Flash | NVFP4（软件 FP4） | 30B MoE | Hopper | **79 tok/s** |
+| Gemma4-31B | ISQ（BF16→Q4K） | 31B Dense | Hopper | **55 tok/s** |
+| Gemma4-26B-A4B | NVFP4 | 26B MoE | RTX 5090 | **137.23 tok/s** |
+| MiniMax-M2.5 | NVFP4（软件 FP4，TP=2） | 229B MoE | Hopper | **64.50 tok/s** |
 
 <details>
 <summary><b>演示视频 — GPU 与 Apple Silicon</b></summary>
@@ -132,6 +130,7 @@ candle-vllm --d 0,1 --m /home/data/Qwen3.5-35B-A3B-GGUF/ --ui-server
 - 支持分块 Prefilling（默认块大小 8K）
 - 支持 CUDA Graph
 - 支持 Qwen3.5 MTP 投机解码，并通过 `--mtp` 使用 CUDA Graph
+- 支持 Qwen4 Dense、MoE 和 Qwen4-Exp 混合模型，包括 QSA 注意力和 Turbo8 KV Cache
 - 支持通过 `--draft-model` 和 `--num-speculative-tokens` 使用外部 DFlash2 投机解码
 - 支持 Model Context Protocol（MCP）和 OpenAI 兼容工具调用
 - 支持 Prefix Caching
