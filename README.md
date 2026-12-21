@@ -81,7 +81,7 @@ candle-vllm --d 0,1 --m /home/data/Qwen3.5-35B-A3B-GGUF/ --ui-server
 
 ## 📈 Performance
 
-> Latest decode references from xInfer. Hardware varies by row; the listed formats include GGUF, FP8, and NVFP4.
+> Reference decode speeds by model, weight format, and GPU.
 
 | Model | Format | Size | Hardware | Decode speed |
 |---|---|---:|---|---:|
