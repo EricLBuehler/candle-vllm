@@ -369,9 +369,8 @@ impl DecoderLayer {
             }
         };
 
-        let xs = (xs + residual)?;
-        let residual = &xs;
-        let xs = self.post_attention_layernorm.forward(&xs)?;
+        let (xs, residual_sum) = self.post_attention_layernorm.forward_add(&xs, residual)?;
+        let residual = &residual_sum;
 
         let shared_output = match (&self.shared_gate, &self.shared_expert) {
             (Some(shared_gate), Some(shared_expert)) => {

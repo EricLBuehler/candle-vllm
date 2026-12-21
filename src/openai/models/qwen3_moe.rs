@@ -348,9 +348,8 @@ impl DecoderLayer {
         let xs =
             self.self_attn
                 .forward(&xs, attention_mask, input_positions, cache, input_metadata)?;
-        let xs = (xs + residual)?;
-        let residual = &xs;
-        let xs = self.post_attention_layernorm.forward(&xs)?;
+        let (xs, residual_sum) = self.post_attention_layernorm.forward_add(&xs, residual)?;
+        let residual = &residual_sum;
         //shared experts for Qwen2 MoE models
         let shared_output = match (&self.shared_gate, &self.shared_expert) {
             (Some(shared_gate), Some(shared_expert)) => {

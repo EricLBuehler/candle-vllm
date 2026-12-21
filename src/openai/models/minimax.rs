@@ -141,9 +141,10 @@ impl MiniMaxDecoderLayer {
         let attn_output =
             self.self_attn
                 .forward(&xs, attention_mask, input_positions, cache, input_metadata)?;
-        let xs = (attn_output + residual)?;
-        let residual = &xs;
-        let xs = self.post_attention_layernorm.forward(&xs)?;
+        let (xs, residual_sum) = self
+            .post_attention_layernorm
+            .forward_add(&attn_output, residual)?;
+        let residual = &residual_sum;
         let mlp_output = self.moe.forward(&xs, input_metadata.moe_is_prefill())?;
         residual + mlp_output
     }

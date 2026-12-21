@@ -3,30 +3,90 @@ use candle_core::{IndexOp, Result, Tensor};
 use candle_nn::{Embedding, LayerNorm, Module, RmsNorm};
 
 pub enum NormX {
-    Rms(RmsNorm, candle_core::DType),
+    Rms(RmsNorm, candle_core::DType, Option<Tensor>, f32),
     Layer(LayerNorm, candle_core::DType),
 }
 
 impl NormX {
     pub fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         let norm_dtype = match self {
-            Self::Rms(_, dt) | Self::Layer(_, dt) => *dt,
+            Self::Rms(_, dt, _, _) | Self::Layer(_, dt) => *dt,
         };
         let in_dtype = xs.dtype();
+        if let Self::Rms(_, _, Some(weight), eps) = self {
+            if let Some(out) = Self::try_fused_rms(xs, weight, *eps)? {
+                return Ok(out);
+            }
+        }
         if in_dtype != norm_dtype {
             let xs = xs.to_dtype(norm_dtype)?;
             let out = match self {
-                Self::Rms(norm, _) => norm.forward(&xs)?,
+                Self::Rms(norm, _, _, _) => norm.forward(&xs)?,
                 Self::Layer(norm, _) => norm.forward(&xs)?,
             };
             out.to_dtype(in_dtype)
         } else {
             let out = match self {
-                Self::Rms(norm, _) => norm.forward(xs)?,
+                Self::Rms(norm, _, _, _) => norm.forward(xs)?,
                 Self::Layer(norm, _) => norm.forward(xs)?,
             };
             Ok(out)
         }
+    }
+
+    /// Fused residual add + RMSNorm, returning both the normalized output and
+    /// the dtype-rounded residual sum used by the next residual connection.
+    pub fn forward_add(&self, x: &Tensor, residual: &Tensor) -> Result<(Tensor, Tensor)> {
+        if let Self::Rms(_, _, Some(weight), eps) = self {
+            if x.device().is_cuda() && residual.dims() == x.dims() {
+                let dims = x.dims().to_vec();
+                let dim = *dims.last().unwrap_or(&0);
+                if dim > 0 && x.elem_count() % dim == 0 && weight.dim(0)? == dim {
+                    let rows = x.elem_count() / dim;
+                    let x = if x.is_contiguous() {
+                        x.clone()
+                    } else {
+                        x.contiguous()?
+                    };
+                    let residual = if residual.is_contiguous() {
+                        residual.clone()
+                    } else {
+                        residual.contiguous()?
+                    };
+                    let (normed, sum) = attention_rs::norm::add_rms_norm(
+                        &x.reshape((rows, dim))?,
+                        &residual.reshape((rows, dim))?,
+                        weight,
+                        *eps,
+                    )?;
+                    return Ok((normed.reshape(dims.clone())?, sum.reshape(dims)?));
+                }
+            }
+        }
+        let sum = (x + residual)?;
+        let normalized = self.forward(&sum)?;
+        Ok((normalized, sum))
+    }
+
+    fn try_fused_rms(xs: &Tensor, weight: &Tensor, eps: f32) -> Result<Option<Tensor>> {
+        if !xs.device().is_cuda() {
+            return Ok(None);
+        }
+        let dims = xs.dims().to_vec();
+        let Some(&dim) = dims.last() else {
+            return Ok(None);
+        };
+        if dim == 0 || xs.elem_count() % dim != 0 || weight.dim(0)? != dim {
+            return Ok(None);
+        }
+        let rows = xs.elem_count() / dim;
+        let xs = if xs.is_contiguous() {
+            xs.clone()
+        } else {
+            xs.contiguous()?
+        };
+        let out = attention_rs::norm::rms_norm(&xs.reshape((rows, dim))?, weight, eps)?;
+        Ok(Some(out.reshape(dims)?))
     }
 }
 
@@ -45,7 +105,13 @@ pub fn rms_norm(
     };
     let weight = if is_gemma { (weight + 1.0)? } else { weight };
     let dt = weight.dtype();
-    Ok(NormX::Rms(RmsNorm::new(weight, eps), dt))
+    let fused_weight = (dt == candle_core::DType::F32).then(|| weight.clone());
+    Ok(NormX::Rms(
+        RmsNorm::new(weight, eps),
+        dt,
+        fused_weight,
+        eps as f32,
+    ))
 }
 
 pub fn layer_norm(

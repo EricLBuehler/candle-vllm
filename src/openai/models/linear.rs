@@ -26,7 +26,11 @@ use crate::candle::{
 use crate::openai::distributed::shard;
 #[cfg(feature = "cuda")]
 use attention_rs::gguf_linear::gguf_iq_matmul;
+#[cfg(feature = "cuda")]
+use attention_rs::gguf_linear::gguf_matmul;
 use attention_rs::gguf_linear::is_iq_gguf_dtype;
+#[cfg(feature = "cuda")]
+use attention_rs::gguf_linear::is_native_gguf_dtype;
 use candle_core::quantized;
 use candle_core::Module;
 pub use candle_nn::var_builder::Shard;
@@ -72,6 +76,15 @@ pub fn linear_is_prefill() -> bool {
 pub fn qmatmul_forward(linear: &QMatMul, x: &Tensor) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     if let QMatMul::QTensor(weight) = linear {
+        let logical_rows = x.elem_count() / x.dim(candle_core::D::Minus1)?;
+        if is_native_gguf_dtype(weight.dtype()) && logical_rows <= 32 {
+            let x = if x.dtype() == DType::F32 {
+                x.clone()
+            } else {
+                x.to_dtype(DType::F32)?
+            };
+            return gguf_matmul(&x, weight);
+        }
         if is_iq_gguf_dtype(weight.dtype()) {
             let x = if x.dtype() == DType::F32 {
                 x.clone()

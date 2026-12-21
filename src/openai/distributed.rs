@@ -471,18 +471,22 @@ impl MergedParallelColumnLinear {
     /// Return a single fused projection before applying its logical splits.
     /// This lets fused gate/up activations consume the output without copying
     /// both halves into separate tensors first.
-    pub fn forward_packed(&self, x: &Tensor) -> Result<Tensor> {
+    pub fn forward_packed(&self, x: &Tensor) -> Result<Option<(Tensor, Vec<usize>)>> {
+        let Some(output_splits) = &self.output_splits else {
+            return Ok(None);
+        };
         if self.linears.len() != 1 {
-            candle_core::bail!(
-                "forward_packed expects a single fused linear, got {}",
-                self.linears.len()
-            );
+            return Ok(None);
         }
         let mut ys = self.linears[0].forward(x)?;
         if let Some(Some(bias)) = self.biases.first() {
             ys = ys.broadcast_add(bias)?;
         }
-        Ok(ys)
+        let split_dim = ys.dims().len().saturating_sub(1);
+        if ys.dim(split_dim)? != output_splits.iter().sum::<usize>() {
+            return Ok(None);
+        }
+        Ok(Some((ys, output_splits.clone())))
     }
 
     pub fn from_packed_local_fp8(

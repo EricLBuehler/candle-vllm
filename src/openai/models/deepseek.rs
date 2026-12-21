@@ -265,9 +265,10 @@ impl DeepSeekDecoderLayer {
             cache,
             input_metadata,
         )?;
-        let xs = (attn_output + residual)?;
-        let residual = &xs;
-        let xs = self.post_attention_layernorm.forward(&xs)?;
+        let (xs, residual_sum) = self
+            .post_attention_layernorm
+            .forward_add(&attn_output, residual)?;
+        let residual = &residual_sum;
 
         let shared_output = if let Some(shared_expert) = &self.shared_expert {
             Some(shared_expert.forward(&xs)?)

@@ -54,13 +54,12 @@ impl Block {
     ) -> Result<Tensor> {
         let residual = x;
         let x = self.rms_1.forward(x)?;
-        let x = (self
+        let attn = self
             .attn
-            .forward(&x, attention_mask, input_positions, cache, input_metadata)?
-            + residual)?;
-        let residual = &x;
-        let x = (self.mlp.forward(&self.rms_2.forward(&x)?)? + residual)?;
-        Ok(x)
+            .forward(&x, attention_mask, input_positions, cache, input_metadata)?;
+        let (x, residual) = self.rms_2.forward_add(&attn, residual)?;
+        let mlp = self.mlp.forward(&x)?;
+        residual + mlp
     }
 
     fn load(
