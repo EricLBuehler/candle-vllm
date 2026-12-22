@@ -24,6 +24,7 @@ pub mod quantized_qwen;
 pub mod quantized_qwen3_5;
 pub mod quantized_qwen3_5_moe;
 pub mod quantized_qwen3_moe;
+mod quantized_qwen4;
 pub mod qwen;
 pub mod qwen3_5;
 pub mod qwen3_5_moe;

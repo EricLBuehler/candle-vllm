@@ -537,6 +537,109 @@ impl GatedDeltaNet {
         self.finish_gdn_output(output, &z, original_dtype)
     }
 
+    /// GGUF packs [Q,K,V,Z] and [beta,alpha] by projection. Restore the
+    /// grouped V-head order before slicing each projection for its TP rank.
+    pub(crate) fn from_qwen4_gguf(
+        vb: &super::quantized_var_builder::VarBuilder,
+        comm: Rc<Comm>,
+        config: &Config,
+        gdn_layer_idx: usize,
+        dtype: DType,
+    ) -> Result<Self> {
+        use crate::openai::models::linear::LinearX;
+        use crate::openai::models::quantized_qwen3_5::{
+            undo_tiled_v_heads_first_dim, undo_tiled_v_heads_last_dim,
+        };
+        let hybrid = resolve_qwen3_hybrid_config(config);
+        let (nk, nv) = (hybrid.num_k_heads, hybrid.num_v_heads);
+        let (head_k_dim, head_v_dim) = (hybrid.key_head_dim, hybrid.value_head_dim);
+        let (rank, world) = (comm.rank(), comm.world_size());
+        if nk == 0 || nv == 0 || nv % nk != 0 || nk % world != 0 || nv % world != 0 {
+            candle_core::bail!("Invalid GDN heads K={nk}, V={nv} for TP={world}");
+        }
+        let (k, v) = (nk * head_k_dim, nv * head_v_dim);
+        let (key_dim, value_dim) = (k / world, v / world);
+        let (num_k_heads, num_v_heads) = (nk / world, nv / world);
+        let hidden = config.hidden_size;
+        let local_v = |w: Tensor, dim: usize| {
+            let rows = num_v_heads * dim;
+            undo_tiled_v_heads_first_dim(&w, nk, nv, dim)?
+                .narrow(0, rank * rows, rows)?
+                .contiguous()
+        };
+        let local_qkv = |w: &Tensor| {
+            let q = w.narrow(0, rank * key_dim, key_dim)?;
+            let key = w.narrow(0, k + rank * key_dim, key_dim)?;
+            let val = local_v(w.narrow(0, 2 * k, v)?, head_v_dim)?;
+            Tensor::cat(&[q, key, val], 0)
+        };
+        let qkvz = vb
+            .get((2 * k + 2 * v, hidden), "attn_qkv_gate.weight")?
+            .dequantize(vb.device())?
+            .to_dtype(dtype)?;
+        let ba = vb
+            .get((2 * nv, hidden), "ssm_beta_alpha.weight")?
+            .dequantize(vb.device())?
+            .to_dtype(dtype)?;
+        let column = |w| TensorParallelColumnLinear::new(LinearX::new(w, None, &None, &None));
+        let projection = GdnProjection::SplitQkvZaLegacy {
+            in_proj_qkv: column(local_qkv(&qkvz)?),
+            in_proj_z: column(local_v(qkvz.narrow(0, 2 * k + v, v)?, head_v_dim)?),
+            in_proj_b: column(local_v(ba.narrow(0, 0, nv)?, 1)?),
+            in_proj_a: column(local_v(ba.narrow(0, nv, nv)?, 1)?),
+        };
+        let conv = vb
+            .get((2 * k + v, hybrid.conv_kernel_size), "ssm_conv1d.weight")?
+            .dequantize(vb.device())?
+            .to_dtype(dtype)?;
+        let conv_weight = local_qkv(&conv)?.unsqueeze(1)?;
+        let out = vb
+            .get((hidden, v), "ssm_out.weight")?
+            .dequantize(vb.device())?
+            .to_dtype(dtype)?;
+        let out = undo_tiled_v_heads_last_dim(&out, nk, nv, head_v_dim)?
+            .narrow(1, rank * value_dim, value_dim)?
+            .contiguous()?;
+        let out_proj =
+            TensorParallelRowLinear::new(LinearX::new(out, None, &None, &None), comm, dtype);
+        let param = |name| local_v(vb.get(nv, name)?.dequantize(vb.device())?, 1);
+        // GGUF stores -exp(A_log) directly.
+        let a_log = param("ssm_a")?.neg()?.log()?;
+        let dt_bias = param("ssm_dt.bias")?;
+        let gdn_norm_weight = vb
+            .get(head_v_dim, "ssm_norm.weight")?
+            .dequantize(vb.device())?;
+        Ok(Self {
+            projection,
+            out_proj,
+            conv_weight,
+            conv_bias: None,
+            a_log,
+            dt_bias,
+            gdn_norm_weight,
+            gdn_norm_bias: None,
+            num_k_heads,
+            num_v_heads,
+            head_k_dim,
+            head_v_dim,
+            key_dim,
+            value_dim,
+            kv_group_size: nv / nk,
+            gdn_layer_idx,
+            rms_norm_eps: config.rms_norm_eps,
+            scale: 1.0 / (head_k_dim as f64).sqrt(),
+            kernel_dtype: if config.is_f16_mode {
+                DType::F32
+            } else {
+                dtype
+            },
+            projection_dtype: dtype,
+            gate_sigmoid: hybrid.gate_sigmoid,
+            conv_mtp_state: None,
+            recurrent_mtp_state: None,
+        })
+    }
+
     pub fn new(
         vb: VarBuilder,
         comm: Rc<Comm>,

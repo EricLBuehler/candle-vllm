@@ -861,6 +861,7 @@ impl DefaultLoader {
                         | "qwen3moe"
                         | "qwen35"
                         | "qwen35moe"
+                        | "qwen4exp"
                         | "glm4"
                         | "glm-dsa"
                         | "deepseek2"
@@ -1093,6 +1094,18 @@ impl DefaultLoader {
                             SeparatorStyle::Qwen,
                         )
                     }
+                }
+                "qwen4exp" => {
+                    let model = Qwen4ForCausalLM::from_gguf(
+                        &vb,
+                        dtype,
+                        kv_cache_dtype,
+                        gguf_comm.clone(),
+                        decoder_nlayers,
+                        Arc::clone(&reporter),
+                    )?;
+                    let cfg = model.get_config().clone();
+                    (LLMModel::Qwen4(Arc::new(model)), cfg, SeparatorStyle::Qwen)
                 }
                 "qwen35moe" => {
                     let model = GGUFQWen3_5MoE::from_gguf(
@@ -2072,6 +2085,11 @@ impl DefaultLoader {
                         context_length: _,
                         chat_template,
                     } = get_gguf_info(&content).unwrap();
+                    let chat_template = if matches!(&model, LLMModel::Qwen4(_)) {
+                        Some(QWEN4_FALLBACK_CHAT_TEMPLATE.to_string())
+                    } else {
+                        chat_template
+                    };
                     (
                         tokenizer,
                         chat_template,

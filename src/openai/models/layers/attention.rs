@@ -47,6 +47,81 @@ pub struct Attention {
 }
 
 impl Attention {
+    pub(crate) fn from_qwen4_gguf(
+        vb: &QVarBuilder,
+        rotary_emb: Arc<ScalingRotaryEmbedding>,
+        cfg: &Config,
+        comm: Rc<Comm>,
+        dtype: DType,
+    ) -> Result<Self> {
+        let (rank, world) = (comm.rank(), comm.world_size());
+        let (num_kv_heads, kv) = kv_head_shard(
+            cfg.num_key_value_heads.unwrap_or(cfg.num_attention_heads),
+            rank,
+            world,
+        )?;
+        if cfg.num_attention_heads % world != 0 {
+            candle_core::bail!("Qwen4 query heads must divide evenly across {world} ranks");
+        }
+        let num_heads = cfg.num_attention_heads / world;
+        let head_dim = cfg
+            .head_dim
+            .unwrap_or(cfg.hidden_size / cfg.num_attention_heads);
+        let col = |name, sd: Shard| {
+            Ok::<_, candle_core::Error>(TensorParallelColumnLinear::new(vb.linear_shard(
+                name,
+                0,
+                sd.rank,
+                sd.world_size,
+                dtype,
+            )?))
+        };
+        let qkv_proj = QkvProjection::Separate {
+            q_proj: col("attn_q.weight", shard(0, rank, world))?,
+            k_proj: col("attn_k.weight", kv)?,
+            v_proj: col("attn_v.weight", kv)?,
+        };
+        let o_proj = TensorParallelRowLinear::new(
+            vb.linear_shard("attn_output.weight", 1, rank, world, dtype)?,
+            comm,
+            dtype,
+        );
+        let norm = |name| {
+            Ok::<_, candle_core::Error>(Some(RmsNorm::new(
+                vb.get(head_dim, name)?.dequantize(vb.device())?,
+                cfg.rms_norm_eps,
+            )))
+        };
+        Ok(Self {
+            qkv_proj,
+            o_proj,
+            q_norm: norm("attn_q_norm.weight")?,
+            k_norm: norm("attn_k_norm.weight")?,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            rotary_emb,
+            attn: PagedAttention::new(
+                num_heads,
+                head_dim,
+                1. / (head_dim as f32).sqrt(),
+                Some(num_kv_heads),
+                cfg.sliding_window,
+                vb.device().clone(),
+                None,
+                cfg.kvcache_dtype.is_fp8_keys(),
+            )?,
+            softcapping: None,
+            dtype,
+            attn_output_gate: true,
+            full_dim_qk_norm: false,
+            qk_l2_norm: false,
+            promote_qk_to_f32: cfg.higher_precision_required(),
+            q_norm_dtype: DType::F32,
+            v_norm_eps: None,
+        })
+    }
+
     fn normalize_sharded_2d(
         t: Tensor,
         shard: candle_nn::var_builder::Shard,

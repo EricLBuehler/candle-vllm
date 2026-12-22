@@ -565,7 +565,7 @@ mod tests {
 
     #[test]
     fn seed_block_affects_only_target_block_hash() {
-        let mut cache = PrefixCache::new(
+        let cache = PrefixCache::new(
             4,
             PrefixCacheConfig {
                 enabled: true,

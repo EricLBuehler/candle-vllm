@@ -79,7 +79,66 @@ impl Qwen4QSAAttention {
             true,
         )?;
 
-        Ok(Self {
+        Ok(Self::from_parts(
+            attention,
+            index_qk_proj,
+            q_norm,
+            k_norm,
+            qwen4,
+            indexer_eps,
+        ))
+    }
+
+    pub(crate) fn from_gguf(
+        vb: &super::super::quantized_var_builder::VarBuilder,
+        rotary_emb: Arc<ScalingRotaryEmbedding>,
+        config: &Config,
+        comm: Rc<Comm>,
+        qwen4: &Qwen4Config,
+        dtype: DType,
+    ) -> Result<Self> {
+        let attention = Attention::from_qwen4_gguf(vb, rotary_emb, config, comm, dtype)?;
+        let dim = qwen4.indexer_head_dim;
+        let proj = |name, heads: usize| {
+            vb.get((heads * dim, config.hidden_size), name)?
+                .dequantize(vb.device())?
+                .to_dtype(dtype)
+        };
+        let q = proj("indexer.q_proj.weight", qwen4.indexer_n_heads)?;
+        let k = proj("indexer.k_proj.weight", qwen4.indexer_kv_heads)?;
+        let index_qk_proj = ReplicatedLinear::from_weight_bias(Tensor::cat(&[q, k], 0)?, None)?;
+        let eps = config.rms_norm_eps;
+        let norm = |name| {
+            let w = vb
+                .get(dim, name)?
+                .dequantize(vb.device())?
+                .to_dtype(dtype)?;
+            Ok::<_, candle_core::Error>(NormX::Rms(
+                candle_nn::RmsNorm::new(w.clone(), eps),
+                dtype,
+                Some(w),
+                eps as f32,
+            ))
+        };
+        Ok(Self::from_parts(
+            attention,
+            index_qk_proj,
+            norm("indexer.q_norm.weight")?,
+            norm("indexer.k_norm.weight")?,
+            qwen4,
+            eps as f32,
+        ))
+    }
+
+    fn from_parts(
+        attention: Attention,
+        index_qk_proj: ReplicatedLinear,
+        q_norm: NormX,
+        k_norm: NormX,
+        qwen4: &Qwen4Config,
+        indexer_eps: f32,
+    ) -> Self {
+        Self {
             attention,
             index_qk_proj,
             q_norm,
@@ -92,7 +151,7 @@ impl Qwen4QSAAttention {
             indexer_eps,
             compressed_cache: Mutex::new(None),
             pending_accum: Mutex::new(None),
-        })
+        }
     }
 
     fn side_cache(&self, key_cache: &Tensor, indexer_dtype: DType) -> Result<Tensor> {

@@ -38,6 +38,38 @@ pub struct Mlp {
 }
 
 impl Mlp {
+    pub(crate) fn shared_gguf(
+        vb: &super::quantized_var_builder::VarBuilder,
+        comm: Rc<Comm>,
+        dtype: DType,
+    ) -> Result<Self> {
+        let col = |name| {
+            Ok::<_, candle::Error>(TensorParallelColumnLinear::new(vb.linear_shard(
+                name,
+                0,
+                comm.rank(),
+                comm.world_size(),
+                dtype,
+            )?))
+        };
+        let gate_up_proj = GateUpProjection::Separate {
+            gate_proj: col("ffn_gate_shexp.weight")?,
+            up_proj: col("ffn_up_shexp.weight")?,
+        };
+        let down = vb.linear_shard(
+            "ffn_down_shexp.weight",
+            1,
+            comm.rank(),
+            comm.world_size(),
+            dtype,
+        )?;
+        Ok(Self {
+            gate_up_proj,
+            down_proj: TensorParallelRowLinear::new(down, comm, dtype),
+            act_fn: candle_nn::Activation::Silu,
+        })
+    }
+
     /// Merge two independently-loaded NVFP4 gate/up projections into a single
     /// fused GEMM (sglang-style). Byte-concatenates the FP4 blocks and E4M3
     /// block scales and carries the per-half weight global scales in
