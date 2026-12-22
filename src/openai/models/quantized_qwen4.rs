@@ -13,7 +13,6 @@ use crate::openai::models::{
         attention::{Attention, AttentionParts, QkvProjection},
         deltanet::{GatedDeltaNet, GdnProjection, GdnWeights},
         mlp::Mlp,
-        others::NormX,
         quantized_var_builder::VarBuilder as QVarBuilder,
         qwen4::{
             ple::{PleHashLayout, PleTableDtype, PleWeights},
@@ -412,18 +411,7 @@ impl Loader<'_> {
         let k = proj("indexer.k_proj.weight", qwen4.indexer_kv_heads)?;
         let index_qk_proj = ReplicatedLinear::from_weight_bias(Tensor::cat(&[q, k], 0)?, None)?;
         let eps = cfg.rms_norm_eps;
-        let norm = |name| {
-            let w = vb
-                .get(dim, name)?
-                .dequantize(vb.device())?
-                .to_dtype(dtype)?;
-            Ok::<_, candle_core::Error>(NormX::Rms(
-                candle_nn::RmsNorm::new(w.clone(), eps),
-                dtype,
-                Some(w),
-                eps as f32,
-            ))
-        };
+        let norm = |name| vb.get(dim, name)?.dequantize(vb.device())?.to_dtype(dtype);
         Ok(Qwen4QSAAttention::from_parts(
             attention,
             index_qk_proj,

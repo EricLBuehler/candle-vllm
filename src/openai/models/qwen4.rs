@@ -166,7 +166,7 @@ impl MoeOrMlp {
     fn forward(&self, xs: &Tensor, is_prefill: bool) -> Result<Tensor> {
         match self {
             Self::Dense(m) => m.forward(xs),
-            Self::Gguf(m) => m.forward_qwen4(xs, is_prefill),
+            Self::Gguf(m) => m.forward(xs, is_prefill),
             Self::FusedMoe(m) => m.forward(xs, is_prefill),
             Self::FusedMoeISQ(m) => m.forward(xs, is_prefill),
             Self::FusedMoeFp8(m) => m.forward(xs, is_prefill),

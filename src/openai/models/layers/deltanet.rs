@@ -715,6 +715,10 @@ impl GatedDeltaNet {
         } else {
             projection_dtype
         };
+        // The CUDA convolution interprets weight and bias pointers using the
+        // input dtype. F16 projections are promoted to F32 before convolution.
+        let conv_weight = conv_weight.to_dtype(kernel_dtype)?;
+        let conv_bias = conv_bias.map(|b| b.to_dtype(kernel_dtype)).transpose()?;
         let d_conv = key_dim * 2 + value_dim;
         let (conv_mtp_state, recurrent_mtp_state) = if mtp_enabled {
             // A verify batch can contain one speculative block per active
