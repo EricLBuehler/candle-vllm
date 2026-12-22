@@ -38,36 +38,17 @@ pub struct Mlp {
 }
 
 impl Mlp {
-    pub(crate) fn shared_gguf(
-        vb: &super::quantized_var_builder::VarBuilder,
-        comm: Rc<Comm>,
-        dtype: DType,
-    ) -> Result<Self> {
-        let col = |name| {
-            Ok::<_, candle::Error>(TensorParallelColumnLinear::new(vb.linear_shard(
-                name,
-                0,
-                comm.rank(),
-                comm.world_size(),
-                dtype,
-            )?))
-        };
-        let gate_up_proj = GateUpProjection::Separate {
-            gate_proj: col("ffn_gate_shexp.weight")?,
-            up_proj: col("ffn_up_shexp.weight")?,
-        };
-        let down = vb.linear_shard(
-            "ffn_down_shexp.weight",
-            1,
-            comm.rank(),
-            comm.world_size(),
-            dtype,
-        )?;
-        Ok(Self {
-            gate_up_proj,
-            down_proj: TensorParallelRowLinear::new(down, comm, dtype),
-            act_fn: candle_nn::Activation::Silu,
-        })
+    pub(in crate::openai::models) fn from_projections(
+        gate_proj: TensorParallelColumnLinear,
+        up_proj: TensorParallelColumnLinear,
+        down_proj: TensorParallelRowLinear,
+        act_fn: candle_nn::Activation,
+    ) -> Self {
+        Self {
+            gate_up_proj: GateUpProjection::Separate { gate_proj, up_proj },
+            down_proj,
+            act_fn,
+        }
     }
 
     /// Merge two independently-loaded NVFP4 gate/up projections into a single

@@ -84,7 +84,7 @@ impl Qwen4HyperConnection {
         } else {
             None
         };
-        Ok(Self {
+        Ok(Self::from_parts(
             hc_count,
             hidden_size,
             hc_norm_weight,
@@ -92,50 +92,27 @@ impl Qwen4HyperConnection {
             input_mix_weight_up,
             block_inject_weight,
             rms_norm_eps,
-        })
+        ))
     }
 
-    pub(crate) fn from_gguf(
-        vb: &super::super::quantized_var_builder::VarBuilder,
-        config: &crate::openai::models::Config,
-        qwen4: &crate::openai::models::qwen4::Qwen4Config,
-        dtype: DType,
-        prefix: &str,
-        inject: bool,
-    ) -> Result<Self> {
-        let (hc_count, hidden_size, rank) = (qwen4.hc_count, config.hidden_size, qwen4.hc_lowrank);
-        let width = hc_count * hidden_size;
-        let name = |suffix| format!("{prefix}_{suffix}.weight");
-        // GGUF has already added the unit offset used by grouped RMSNorm.
-        let hc_norm_weight =
-            (vb.get(width, &name("norm"))?.dequantize(vb.device())? - 1.)?.to_dtype(dtype)?;
-        let rows = if inject { rank + hc_count } else { rank };
-        let packed = vb
-            .get(
-                (rows, width),
-                &name(if inject { "down_inject" } else { "down" }),
-            )?
-            .dequantize(vb.device())?
-            .to_dtype(dtype)?;
-        let linear = |w| Linear::new(w, None, &None, &None);
-        let block_inject_weight = if inject {
-            Some(linear(packed.narrow(0, rank, hc_count)?))
-        } else {
-            None
-        };
-        Ok(Self {
+    pub(in crate::openai::models) fn from_parts(
+        hc_count: usize,
+        hidden_size: usize,
+        hc_norm_weight: Tensor,
+        input_mix_weight_down: Linear,
+        input_mix_weight_up: Linear,
+        block_inject_weight: Option<Linear>,
+        rms_norm_eps: f64,
+    ) -> Self {
+        Self {
             hc_count,
             hidden_size,
             hc_norm_weight,
-            rms_norm_eps: config.rms_norm_eps,
-            input_mix_weight_down: linear(packed.narrow(0, 0, rank)?),
-            input_mix_weight_up: linear(
-                vb.get((width, rank), &name("up"))?
-                    .dequantize(vb.device())?
-                    .to_dtype(dtype)?,
-            ),
+            input_mix_weight_down,
+            input_mix_weight_up,
             block_inject_weight,
-        })
+            rms_norm_eps,
+        }
     }
 
     /// Read: collapse hc branches to block input.

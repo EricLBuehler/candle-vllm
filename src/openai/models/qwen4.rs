@@ -151,7 +151,7 @@ pub fn resolve_qwen4_layer_types(config: &Config) -> Vec<String> {
 // MoE dispatch (reused from qwen3_5_moe pattern)
 // =============================================================================
 
-enum MoeOrMlp {
+pub(super) enum MoeOrMlp {
     Dense(Mlp),
     Gguf(super::quantized_qwen3_5_moe::FusedMoe),
     FusedMoe(FusedMoe),
@@ -181,7 +181,7 @@ impl MoeOrMlp {
 // Attention type: QSA sparse attention or GatedDeltaNet
 // =============================================================================
 
-enum Qwen4AttnType {
+pub(super) enum Qwen4AttnType {
     QSAAttention(Qwen4QSAAttention),
     LinearAttention(GatedDeltaNet),
 }
@@ -191,65 +191,16 @@ enum Qwen4AttnType {
 // =============================================================================
 
 pub struct Qwen4DecoderLayer {
-    attn: Qwen4AttnType,
-    mlp: MoeOrMlp,
-    shared_gate: Option<Linear>,
-    shared_expert: Option<Mlp>,
-    attn_hyper_connection: Qwen4HyperConnection,
-    mlp_hyper_connection: Qwen4HyperConnection,
-    ple: Option<crate::openai::models::layers::qwen4::Qwen4Ple>,
+    pub(super) attn: Qwen4AttnType,
+    pub(super) mlp: MoeOrMlp,
+    pub(super) shared_gate: Option<Linear>,
+    pub(super) shared_expert: Option<Mlp>,
+    pub(super) attn_hyper_connection: Qwen4HyperConnection,
+    pub(super) mlp_hyper_connection: Qwen4HyperConnection,
+    pub(super) ple: Option<crate::openai::models::layers::qwen4::Qwen4Ple>,
 }
 
 impl Qwen4DecoderLayer {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn from_gguf(
-        vb: &super::layers::quantized_var_builder::VarBuilder,
-        block: &super::layers::quantized_var_builder::VarBuilder,
-        prefix: &str,
-        cfg: &Config,
-        q4: &Qwen4Config,
-        moe: &QwenMoEConfig,
-        ple: Option<super::layers::qwen4::Qwen4Ple>,
-        rotary: Arc<ScalingRotaryEmbedding>,
-        comm: Rc<Comm>,
-        dtype: DType,
-        kind: &str,
-        gdn_idx: usize,
-    ) -> Result<Self> {
-        use super::quantized_qwen3_5_moe::FusedMoe as GgufMoe;
-        let attn = if kind == "linear_attention" {
-            let gdn = GatedDeltaNet::from_qwen4_gguf(block, comm.clone(), cfg, gdn_idx, dtype)?;
-            Qwen4AttnType::LinearAttention(gdn)
-        } else {
-            Qwen4AttnType::QSAAttention(Qwen4QSAAttention::from_gguf(
-                block,
-                rotary.clone(),
-                cfg,
-                comm.clone(),
-                q4,
-                dtype,
-            )?)
-        };
-        let gate = block
-            .get(cfg.hidden_size, "ffn_gate_inp_shexp.weight")?
-            .dequantize(block.device())?
-            .to_dtype(dtype)?
-            .unsqueeze(0)?;
-        Ok(Self {
-            attn,
-            ple,
-            mlp: MoeOrMlp::Gguf(GgufMoe::load(vb, prefix, moe, dtype, comm.clone())?),
-            shared_gate: Some(Linear::new(gate, None, &None, &None)),
-            shared_expert: Some(Mlp::shared_gguf(block, comm.clone(), dtype)?),
-            attn_hyper_connection: Qwen4HyperConnection::from_gguf(
-                block, cfg, q4, dtype, "hc_attn", true,
-            )?,
-            mlp_hyper_connection: Qwen4HyperConnection::from_gguf(
-                block, cfg, q4, dtype, "hc_ffn", true,
-            )?,
-        })
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         vb: VarBuilderX,

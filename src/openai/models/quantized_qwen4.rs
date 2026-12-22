@@ -1,20 +1,34 @@
 //! GGUF stores Qwen4's decoder metadata and PLE hash layout in the first shard.
 use super::qwen4::{
-    resolve_qwen4_config, resolve_qwen4_layer_types, Qwen4DecoderLayer, Qwen4ForCausalLM,
+    resolve_qwen4_config, resolve_qwen4_layer_types, MoeOrMlp, Qwen4AttnType, Qwen4Config,
+    Qwen4DecoderLayer, Qwen4ForCausalLM, Qwen4PleConfig,
 };
 use crate::backend::progress::{ProgressLike, ProgressReporter};
-use crate::openai::distributed::{Comm, VocabParallelLinear};
+use crate::openai::distributed::{
+    kv_head_shard, shard, Comm, ReplicatedLinear, TensorParallelColumnLinear,
+    TensorParallelRowLinear, VocabParallelLinear,
+};
 use crate::openai::models::{
     layers::{
+        attention::{Attention, AttentionParts, QkvProjection},
+        deltanet::{GatedDeltaNet, GdnProjection, GdnWeights},
+        mlp::Mlp,
+        others::NormX,
         quantized_var_builder::VarBuilder as QVarBuilder,
-        qwen4::{ple::PleHashLayout, Qwen4HyperConnection, Qwen4Ple},
+        qwen4::{
+            ple::{PleHashLayout, PleTableDtype, PleWeights},
+            Qwen4HyperConnection, Qwen4Ple, Qwen4QSAAttention,
+        },
         rotary_emb::ScalingRotaryEmbedding,
     },
-    quantized_qwen3_5_moe::GGUFQWen3_5MoE,
-    Config, KvCacheDtype, MoEConfig, QwenMoEConfig, TokenID,
+    linear::LinearX,
+    quantized_qwen3_5::{undo_tiled_v_heads_first_dim, undo_tiled_v_heads_last_dim},
+    quantized_qwen3_5_moe::{FusedMoe, GGUFQWen3_5MoE},
+    resolve_qwen3_hybrid_config, Config, KvCacheDtype, MoEConfig, QwenMoEConfig, TokenID,
 };
 use candle_core::quantized::gguf_file::Value;
-use candle_core::{DType, Result};
+use candle_core::{DType, Result, Tensor};
+use candle_nn::{var_builder::Shard, RmsNorm};
 use either::Either;
 use parking_lot::RwLock;
 use std::collections::HashMap;
@@ -181,6 +195,329 @@ impl Metadata {
     }
 }
 
+/// Converts one block at a time. Only the small projections are expanded
+/// into the activation dtype. Routed experts and the output head stay quantized.
+struct Loader<'a> {
+    cfg: &'a Config,
+    q4: &'a Qwen4Config,
+    comm: Rc<Comm>,
+    dtype: DType,
+}
+
+impl Loader<'_> {
+    fn ple(
+        &self,
+        root: &QVarBuilder,
+        vb: &QVarBuilder,
+        ple: &Qwen4PleConfig,
+        layout: PleHashLayout,
+    ) -> Result<Qwen4Ple> {
+        let (config, hc_count, dtype) = (self.cfg, self.q4.hc_count, self.dtype);
+        use candle_core::quantized::GgmlDType;
+        let PleHashLayout {
+            multipliers,
+            head_sizes,
+            head_offsets,
+            ..
+        } = &layout;
+        let device = vb.device();
+        let hidden = config.hidden_size;
+        let width = hc_count * hidden;
+        let (data, kind, rows, head_dim) = root.mmap_matrix("per_layer_token_embd.weight")?;
+        let table_dtype = match kind {
+            GgmlDType::IQ4_NL => PleTableDtype::Iq4Nl,
+            GgmlDType::BF16 => PleTableDtype::BF16,
+            GgmlDType::F16 => PleTableDtype::F16,
+            GgmlDType::F32 => PleTableDtype::F32,
+            _ => candle_core::bail!("Unsupported Qwen4 PLE GGUF type {kind:?}"),
+        };
+        let heads = (ple.ngram_size - 1) * ple.heads_per_ngram;
+        if heads * head_dim != ple.ple_embed_dim
+            || head_sizes.len() != heads
+            || head_offsets.len() != heads
+            || multipliers.len() != ple.ngram_size
+            || head_sizes.iter().zip(head_offsets).any(|(&n, &off)| {
+                n <= 0 || off < 0 || off.checked_add(n).is_none_or(|end| end as usize > rows)
+            })
+        {
+            candle_core::bail!("Invalid Qwen4 GGUF PLE hash layout for table [{rows}, {head_dim}]");
+        }
+        let table = Qwen4Ple::mapped_table(data, table_dtype, rows, head_dim)?;
+        let proj = |name, out: usize| {
+            Ok::<_, candle_core::Error>(candle_nn::Linear::new(
+                vb.get((out, ple.ple_embed_dim), name)?
+                    .dequantize(device)?
+                    .to_dtype(dtype)?,
+                None,
+            ))
+        };
+        let norm = |name| {
+            (vb.get(width, name)?.dequantize(device)? - 1.)?
+                .to_dtype(dtype)?
+                .reshape((hc_count, hidden))
+        };
+        let conv = vb
+            .get((width, ple.ple_conv_kernel_size), "ple_conv1d.weight")?
+            .dequantize(device)?;
+        let weights = PleWeights {
+            key_proj: proj("ple_key.weight", width)?,
+            value_proj: proj("ple_value.weight", hidden)?,
+            norm_key_w: norm("ple_norm_key.weight")?,
+            norm_query_w: norm("ple_norm_query.weight")?,
+            norm_conv_w: norm("ple_norm_conv.weight")?,
+            conv_weight: conv,
+        };
+        Qwen4Ple::from_parts(ple, config, hc_count, dtype, device, weights, table, layout)
+    }
+
+    fn hyper_connection(
+        &self,
+        vb: &QVarBuilder,
+        prefix: &str,
+        inject: bool,
+    ) -> Result<Qwen4HyperConnection> {
+        let (config, qwen4, dtype) = (self.cfg, self.q4, self.dtype);
+        let (hc_count, hidden_size, rank) = (qwen4.hc_count, config.hidden_size, qwen4.hc_lowrank);
+        let width = hc_count * hidden_size;
+        let name = |suffix| format!("{prefix}_{suffix}.weight");
+        // GGUF has already added the unit offset used by grouped RMSNorm.
+        let hc_norm_weight =
+            (vb.get(width, &name("norm"))?.dequantize(vb.device())? - 1.)?.to_dtype(dtype)?;
+        let rows = if inject { rank + hc_count } else { rank };
+        let packed = vb
+            .get(
+                (rows, width),
+                &name(if inject { "down_inject" } else { "down" }),
+            )?
+            .dequantize(vb.device())?
+            .to_dtype(dtype)?;
+        let linear = |w| LinearX::new(w, None, &None, &None);
+        let block_inject_weight = if inject {
+            Some(linear(packed.narrow(0, rank, hc_count)?))
+        } else {
+            None
+        };
+        let down = linear(packed.narrow(0, 0, rank)?);
+        let up = linear(
+            vb.get((width, rank), &name("up"))?
+                .dequantize(vb.device())?
+                .to_dtype(dtype)?,
+        );
+        Ok(Qwen4HyperConnection::from_parts(
+            hc_count,
+            hidden_size,
+            hc_norm_weight,
+            down,
+            up,
+            block_inject_weight,
+            config.rms_norm_eps,
+        ))
+    }
+
+    fn shared_expert(&self, vb: &QVarBuilder) -> Result<Mlp> {
+        let (comm, dtype) = (self.comm.clone(), self.dtype);
+        let col = |name| -> Result<_> {
+            Ok(TensorParallelColumnLinear::new(vb.linear_shard(
+                name,
+                0,
+                comm.rank(),
+                comm.world_size(),
+                dtype,
+            )?))
+        };
+        let gate = col("ffn_gate_shexp.weight")?;
+        let up = col("ffn_up_shexp.weight")?;
+        let down = vb.linear_shard(
+            "ffn_down_shexp.weight",
+            1,
+            comm.rank(),
+            comm.world_size(),
+            dtype,
+        )?;
+        Ok(Mlp::from_projections(
+            gate,
+            up,
+            TensorParallelRowLinear::new(down, comm, dtype),
+            candle_nn::Activation::Silu,
+        ))
+    }
+
+    fn attention(
+        &self,
+        vb: &QVarBuilder,
+        rotary: Arc<ScalingRotaryEmbedding>,
+    ) -> Result<Qwen4QSAAttention> {
+        let (cfg, qwen4, comm, dtype) = (self.cfg, self.q4, self.comm.clone(), self.dtype);
+        let (rank, world) = (comm.rank(), comm.world_size());
+        let (num_kv_heads, kv) = kv_head_shard(
+            cfg.num_key_value_heads.unwrap_or(cfg.num_attention_heads),
+            rank,
+            world,
+        )?;
+        if cfg.num_attention_heads % world != 0 {
+            candle_core::bail!("Qwen4 query heads must divide evenly across {world} ranks");
+        }
+        let num_heads = cfg.num_attention_heads / world;
+        let head_dim = cfg
+            .head_dim
+            .unwrap_or(cfg.hidden_size / cfg.num_attention_heads);
+        let col = |name, sd: Shard| {
+            Ok::<_, candle_core::Error>(TensorParallelColumnLinear::new(vb.linear_shard(
+                name,
+                0,
+                sd.rank,
+                sd.world_size,
+                dtype,
+            )?))
+        };
+        let qkv_proj = QkvProjection::Separate {
+            q_proj: col("attn_q.weight", shard(0, rank, world))?,
+            k_proj: col("attn_k.weight", kv)?,
+            v_proj: col("attn_v.weight", kv)?,
+        };
+        let o_proj = TensorParallelRowLinear::new(
+            vb.linear_shard("attn_output.weight", 1, rank, world, dtype)?,
+            comm,
+            dtype,
+        );
+        let norm = |name| {
+            Ok::<_, candle_core::Error>(Some(RmsNorm::new(
+                vb.get(head_dim, name)?.dequantize(vb.device())?,
+                cfg.rms_norm_eps,
+            )))
+        };
+        let parts = AttentionParts {
+            qkv_proj,
+            o_proj,
+            q_norm: norm("attn_q_norm.weight")?,
+            k_norm: norm("attn_k_norm.weight")?,
+            q_norm_dtype: DType::F32,
+            full_dim_qk_norm: false,
+            attn_output_gate: true,
+            attention_heads: num_heads,
+            kv_heads: num_kv_heads,
+            qk_l2_norm: false,
+            v_norm_eps: None,
+            attention_scale: None,
+            sliding_window: cfg.sliding_window,
+        };
+        let attention = Attention::from_parts(cfg, vb.device(), dtype, rotary, parts)?;
+        let dim = qwen4.indexer_head_dim;
+        let proj = |name, heads: usize| {
+            vb.get((heads * dim, cfg.hidden_size), name)?
+                .dequantize(vb.device())?
+                .to_dtype(dtype)
+        };
+        let q = proj("indexer.q_proj.weight", qwen4.indexer_n_heads)?;
+        let k = proj("indexer.k_proj.weight", qwen4.indexer_kv_heads)?;
+        let index_qk_proj = ReplicatedLinear::from_weight_bias(Tensor::cat(&[q, k], 0)?, None)?;
+        let eps = cfg.rms_norm_eps;
+        let norm = |name| {
+            let w = vb
+                .get(dim, name)?
+                .dequantize(vb.device())?
+                .to_dtype(dtype)?;
+            Ok::<_, candle_core::Error>(NormX::Rms(
+                candle_nn::RmsNorm::new(w.clone(), eps),
+                dtype,
+                Some(w),
+                eps as f32,
+            ))
+        };
+        Ok(Qwen4QSAAttention::from_parts(
+            attention,
+            index_qk_proj,
+            norm("indexer.q_norm.weight")?,
+            norm("indexer.k_norm.weight")?,
+            qwen4,
+            eps as f32,
+        ))
+    }
+
+    // GGUF packs [Q,K,V,Z] and [beta,alpha] by projection. Restore the
+    // grouped V-head order before slicing each projection for its TP rank.
+    fn gdn(&self, vb: &QVarBuilder, gdn_layer_idx: usize) -> Result<GatedDeltaNet> {
+        let (config, comm, dtype) = (self.cfg, self.comm.clone(), self.dtype);
+        let hybrid = resolve_qwen3_hybrid_config(config);
+        let (nk, nv) = (hybrid.num_k_heads, hybrid.num_v_heads);
+        let (head_k_dim, head_v_dim) = (hybrid.key_head_dim, hybrid.value_head_dim);
+        let (rank, world) = (comm.rank(), comm.world_size());
+        if nk == 0 || nv == 0 || nv % nk != 0 || nk % world != 0 || nv % world != 0 {
+            candle_core::bail!("Invalid GDN heads K={nk}, V={nv} for TP={world}");
+        }
+        let (k, v) = (nk * head_k_dim, nv * head_v_dim);
+        let (key_dim, value_dim) = (k / world, v / world);
+        let num_v_heads = nv / world;
+        let hidden = config.hidden_size;
+        let local_v = |w: Tensor, dim: usize| {
+            let rows = num_v_heads * dim;
+            undo_tiled_v_heads_first_dim(&w, nk, nv, dim)?
+                .narrow(0, rank * rows, rows)?
+                .contiguous()
+        };
+        let local_qkv = |w: &Tensor| {
+            let q = w.narrow(0, rank * key_dim, key_dim)?;
+            let key = w.narrow(0, k + rank * key_dim, key_dim)?;
+            let val = local_v(w.narrow(0, 2 * k, v)?, head_v_dim)?;
+            Tensor::cat(&[q, key, val], 0)
+        };
+        let qkvz = vb
+            .get((2 * k + 2 * v, hidden), "attn_qkv_gate.weight")?
+            .dequantize(vb.device())?
+            .to_dtype(dtype)?;
+        let ba = vb
+            .get((2 * nv, hidden), "ssm_beta_alpha.weight")?
+            .dequantize(vb.device())?
+            .to_dtype(dtype)?;
+        let column = |w| TensorParallelColumnLinear::new(LinearX::new(w, None, &None, &None));
+        let projection = GdnProjection::SplitQkvZaLegacy {
+            in_proj_qkv: column(local_qkv(&qkvz)?),
+            in_proj_z: column(local_v(qkvz.narrow(0, 2 * k + v, v)?, head_v_dim)?),
+            in_proj_b: column(local_v(ba.narrow(0, 0, nv)?, 1)?),
+            in_proj_a: column(local_v(ba.narrow(0, nv, nv)?, 1)?),
+        };
+        let conv = vb
+            .get((2 * k + v, hybrid.conv_kernel_size), "ssm_conv1d.weight")?
+            .dequantize(vb.device())?
+            .to_dtype(dtype)?;
+        let conv_weight = local_qkv(&conv)?.unsqueeze(1)?;
+        let out = vb
+            .get((hidden, v), "ssm_out.weight")?
+            .dequantize(vb.device())?
+            .to_dtype(dtype)?;
+        let out = undo_tiled_v_heads_last_dim(&out, nk, nv, head_v_dim)?
+            .narrow(1, rank * value_dim, value_dim)?
+            .contiguous()?;
+        let out_proj =
+            TensorParallelRowLinear::new(LinearX::new(out, None, &None, &None), comm, dtype);
+        let param = |name| local_v(vb.get(nv, name)?.dequantize(vb.device())?, 1);
+        // GGUF stores -exp(A_log) directly.
+        let a_log = param("ssm_a")?.neg()?.log()?;
+        let dt_bias = param("ssm_dt.bias")?;
+        let gdn_norm_weight = vb
+            .get(head_v_dim, "ssm_norm.weight")?
+            .dequantize(vb.device())?;
+        GatedDeltaNet::from_weights(
+            config,
+            gdn_layer_idx,
+            dtype,
+            world,
+            &hybrid,
+            GdnWeights {
+                projection,
+                out_proj,
+                conv_weight,
+                conv_bias: None,
+                a_log,
+                dt_bias,
+                gdn_norm_weight,
+                gdn_norm_bias: None,
+            },
+            false,
+        )
+    }
+}
+
 impl Qwen4ForCausalLM {
     pub(crate) fn from_gguf(
         vb: &QVarBuilder,
@@ -214,6 +551,12 @@ impl Qwen4ForCausalLM {
             device,
             true,
         )?);
+        let loader = Loader {
+            cfg: &cfg,
+            q4: &q4,
+            comm: comm.clone(),
+            dtype,
+        };
         let mut layers = Vec::with_capacity(decoder_layers);
         let mut gdn_idx = 0;
         for (i, kind) in resolve_qwen4_layer_types(&cfg).iter().enumerate() {
@@ -221,13 +564,10 @@ impl Qwen4ForCausalLM {
             let block = vb.pp(&prefix);
             let ple = if let Some(ple) = q4.ple.as_ref().filter(|p| p.layer_ids.contains(&(i + 1)))
             {
-                Some(Qwen4Ple::from_gguf(
+                Some(loader.ple(
                     vb,
                     &block,
                     ple,
-                    &cfg,
-                    q4.hc_count,
-                    dtype,
                     PleHashLayout {
                         multipliers: md.integers("ple.layer_multipliers")?,
                         head_sizes: md.integers("ple.head_vocab_sizes")?,
@@ -238,26 +578,30 @@ impl Qwen4ForCausalLM {
             } else {
                 None
             };
-            layers.push(Qwen4DecoderLayer::from_gguf(
-                vb,
-                &block,
-                &prefix,
-                &cfg,
-                &q4,
-                moe,
-                ple,
-                rotary.clone(),
-                comm.clone(),
-                dtype,
-                kind,
-                gdn_idx,
-            )?);
-            if kind == "linear_attention" {
+            let attn = if kind == "linear_attention" {
+                let gdn = loader.gdn(&block, gdn_idx)?;
                 gdn_idx += 1;
-            }
+                Qwen4AttnType::LinearAttention(gdn)
+            } else {
+                Qwen4AttnType::QSAAttention(loader.attention(&block, rotary.clone())?)
+            };
+            let gate = block
+                .get(cfg.hidden_size, "ffn_gate_inp_shexp.weight")?
+                .dequantize(device)?
+                .to_dtype(dtype)?
+                .unsqueeze(0)?;
+            layers.push(Qwen4DecoderLayer {
+                attn,
+                ple,
+                mlp: MoeOrMlp::Gguf(FusedMoe::load(vb, &prefix, moe, dtype, comm.clone())?),
+                shared_gate: Some(LinearX::new(gate, None, &None, &None)),
+                shared_expert: Some(loader.shared_expert(&block)?),
+                attn_hyper_connection: loader.hyper_connection(&block, "hc_attn", true)?,
+                mlp_hyper_connection: loader.hyper_connection(&block, "hc_ffn", true)?,
+            });
             reporter.write().set_progress(i + 1);
         }
-        let mixer = Qwen4HyperConnection::from_gguf(vb, &cfg, &q4, dtype, "output_hc", false)?;
+        let mixer = loader.hyper_connection(vb, "output_hc", false)?;
         let head = VocabParallelLinear::load_from_gguf(
             vb,
             "output.weight",
@@ -284,7 +628,6 @@ impl Qwen4ForCausalLM {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::openai::models::resolve_qwen3_hybrid_config;
     #[test]
     fn decoder_uses_gguf_layout_and_excludes_prediction_layers() -> Result<()> {
         let mut fields = HashMap::new();

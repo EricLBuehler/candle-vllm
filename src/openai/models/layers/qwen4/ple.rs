@@ -169,7 +169,7 @@ fn make_vocab_layout(
 // =============================================================================
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum PleTableDtype {
+pub(in crate::openai::models) enum PleTableDtype {
     Iq4Nl,
     F8E4M3,
     BF16,
@@ -236,7 +236,7 @@ impl PleShardData {
     }
 }
 
-struct PleTable {
+pub(in crate::openai::models) struct PleTable {
     shards: Vec<Option<PleShard>>,
     shard_rows: usize,
     head_dim: usize,
@@ -602,13 +602,13 @@ pub(crate) struct PleHashLayout {
     pub eos_token_id: i64,
 }
 
-struct PleWeights {
-    key_proj: Linear,
-    value_proj: Linear,
-    norm_key_w: Tensor,
-    norm_query_w: Tensor,
-    norm_conv_w: Tensor,
-    conv_weight: Tensor,
+pub(in crate::openai::models) struct PleWeights {
+    pub key_proj: Linear,
+    pub value_proj: Linear,
+    pub norm_key_w: Tensor,
+    pub norm_query_w: Tensor,
+    pub norm_conv_w: Tensor,
+    pub conv_weight: Tensor,
 }
 
 pub struct Qwen4Ple {
@@ -821,54 +821,22 @@ impl Qwen4Ple {
         )
     }
 
-    pub(crate) fn from_gguf(
-        root: &super::super::quantized_var_builder::VarBuilder,
-        vb: &super::super::quantized_var_builder::VarBuilder,
-        ple: &Qwen4PleConfig,
-        config: &crate::openai::models::Config,
-        hc_count: usize,
-        dtype: DType,
-        layout: PleHashLayout,
-    ) -> Result<Self> {
-        use candle_core::quantized::GgmlDType;
-        let PleHashLayout {
-            multipliers,
-            head_sizes,
-            head_offsets,
-            ..
-        } = &layout;
-        let device = vb.device();
-        let hidden = config.hidden_size;
-        let width = hc_count * hidden;
-        let (data, kind, rows, head_dim) = root.mmap_matrix("per_layer_token_embd.weight")?;
-        let table_dtype = match kind {
-            GgmlDType::IQ4_NL => PleTableDtype::Iq4Nl,
-            GgmlDType::BF16 => PleTableDtype::BF16,
-            GgmlDType::F16 => PleTableDtype::F16,
-            GgmlDType::F32 => PleTableDtype::F32,
-            _ => candle_core::bail!("Unsupported Qwen4 PLE GGUF type {kind:?}"),
-        };
-        let heads = (ple.ngram_size - 1) * ple.heads_per_ngram;
-        if heads * head_dim != ple.ple_embed_dim
-            || head_sizes.len() != heads
-            || head_offsets.len() != heads
-            || multipliers.len() != ple.ngram_size
-            || head_sizes.iter().zip(head_offsets).any(|(&n, &off)| {
-                n <= 0 || off < 0 || off.checked_add(n).is_none_or(|end| end as usize > rows)
-            })
-        {
-            candle_core::bail!("Invalid Qwen4 GGUF PLE hash layout for table [{rows}, {head_dim}]");
-        }
+    pub(in crate::openai::models) fn mapped_table(
+        data: Mmap,
+        table_dtype: PleTableDtype,
+        rows: usize,
+        head_dim: usize,
+    ) -> Result<PleTable> {
         let (data, ram_bytes) = if Self::ram_backed()? {
             let start = std::time::Instant::now();
             let len = data.len();
             tracing::info!(
-                "Preloading {:.2} GiB of {kind:?} Qwen4 GGUF PLE weights into CPU RAM",
+                "Preloading {:.2} GiB of {table_dtype:?} Qwen4 PLE weights into CPU RAM",
                 len as f64 / (1u64 << 30) as f64
             );
             let bytes = data.to_vec();
             tracing::info!(
-                "Qwen4 GGUF PLE table loaded in {:.1}s",
+                "Qwen4 PLE table loaded in {:.1}s",
                 start.elapsed().as_secs_f64()
             );
             (PleShardData::Ram(Arc::new(bytes)), len)
@@ -877,11 +845,11 @@ impl Qwen4Ple {
             // for every page fault, particularly on network filesystems.
             #[cfg(unix)]
             if let Err(err) = data.advise(memmap2::Advice::Random) {
-                tracing::debug!("Could not set random access on GGUF PLE table: {err}");
+                tracing::debug!("Could not set random access on PLE table: {err}");
             }
             (PleShardData::Mmap(Arc::new(data)), 0)
         };
-        let table = PleTable {
+        Ok(PleTable {
             shards: vec![Some(PleShard {
                 data,
                 data_offset: 0,
@@ -893,36 +861,11 @@ impl Qwen4Ple {
             scale: 1.,
             fp8_lut: [0.; 256],
             ram_bytes,
-        };
-        let proj = |name, out: usize| {
-            Ok::<_, candle_core::Error>(Linear::new(
-                vb.get((out, ple.ple_embed_dim), name)?
-                    .dequantize(device)?
-                    .to_dtype(dtype)?,
-                None,
-            ))
-        };
-        let norm = |name| {
-            (vb.get(width, name)?.dequantize(device)? - 1.)?
-                .to_dtype(dtype)?
-                .reshape((hc_count, hidden))
-        };
-        let conv = vb
-            .get((width, ple.ple_conv_kernel_size), "ple_conv1d.weight")?
-            .dequantize(device)?;
-        let weights = PleWeights {
-            key_proj: proj("ple_key.weight", width)?,
-            value_proj: proj("ple_value.weight", hidden)?,
-            norm_key_w: norm("ple_norm_key.weight")?,
-            norm_query_w: norm("ple_norm_query.weight")?,
-            norm_conv_w: norm("ple_norm_conv.weight")?,
-            conv_weight: conv,
-        };
-        Self::from_parts(ple, config, hc_count, dtype, device, weights, table, layout)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn from_parts(
+    pub(in crate::openai::models) fn from_parts(
         ple: &Qwen4PleConfig,
         config: &crate::openai::models::Config,
         hc_count: usize,
