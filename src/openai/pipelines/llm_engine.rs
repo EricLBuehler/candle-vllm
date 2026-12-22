@@ -858,8 +858,10 @@ impl LLMEngine {
                 // when cache planning reserves additional parallel capacity.
                 // Capturing graphs for that unused capacity wastes substantial
                 // GPU memory on hybrid models and can OOM during startup.
-                let graph_batch_capacity =
-                    scheduler_config.max_num_seqs.min(mamba_slot_capacity).max(1);
+                let graph_batch_capacity = scheduler_config
+                    .max_num_seqs
+                    .min(mamba_slot_capacity)
+                    .max(1);
                 pipeline.clamp_graph_capture_batches(graph_batch_capacity);
                 pipeline.clamp_mamba_graph_capture_batches(mamba_slot_capacity);
             }

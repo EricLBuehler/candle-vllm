@@ -1,6 +1,5 @@
 use crate::openai::distributed::{Comm, ReplicatedLinear};
 use crate::openai::models::layers::attention::Attention;
-use crate::openai::models::layers::others::{rms_norm, NormX};
 use crate::openai::models::layers::rotary_emb::ScalingRotaryEmbedding;
 use crate::openai::models::layers::VarBuilderX;
 use crate::openai::models::qwen4::Qwen4Config;
@@ -16,8 +15,8 @@ use std::sync::{Arc, Mutex};
 pub struct Qwen4QSAAttention {
     attention: Attention,
     index_qk_proj: ReplicatedLinear,
-    q_norm: NormX,
-    k_norm: NormX,
+    q_norm: Tensor,
+    k_norm: Tensor,
     indexer_heads: usize,
     indexer_kv_heads: usize,
     indexer_head_dim: usize,
@@ -64,22 +63,34 @@ impl Qwen4QSAAttention {
             &config.quantization_config,
         )?;
         let indexer_eps = config.rms_norm_eps as f32;
-        let q_norm = rms_norm(
-            qwen4.indexer_head_dim,
-            indexer_eps as f64,
-            vb.pp("indexer.q_layernorm"),
-            dtype,
-            true,
-        )?;
-        let k_norm = rms_norm(
-            qwen4.indexer_head_dim,
-            indexer_eps as f64,
-            vb.pp("indexer.k_layernorm"),
-            dtype,
-            true,
-        )?;
+        let norm = |name: &str| {
+            vb.pp(name)
+                .get(qwen4.indexer_head_dim, "weight")?
+                .to_dtype(dtype)?
+                + 1.0
+        };
+        let q_norm = norm("indexer.q_layernorm")?;
+        let k_norm = norm("indexer.k_layernorm")?;
 
-        Ok(Self {
+        Ok(Self::from_parts(
+            attention,
+            index_qk_proj,
+            q_norm,
+            k_norm,
+            qwen4,
+            indexer_eps,
+        ))
+    }
+
+    pub(in crate::openai::models) fn from_parts(
+        attention: Attention,
+        index_qk_proj: ReplicatedLinear,
+        q_norm: Tensor,
+        k_norm: Tensor,
+        qwen4: &Qwen4Config,
+        indexer_eps: f32,
+    ) -> Self {
+        Self {
             attention,
             index_qk_proj,
             q_norm,
@@ -92,7 +103,7 @@ impl Qwen4QSAAttention {
             indexer_eps,
             compressed_cache: Mutex::new(None),
             pending_accum: Mutex::new(None),
-        })
+        }
     }
 
     fn side_cache(&self, key_cache: &Tensor, indexer_dtype: DType) -> Result<Tensor> {
@@ -154,6 +165,34 @@ impl Qwen4QSAAttention {
         Ok(accum.clone())
     }
 
+    fn prepare_index_qk(
+        &self,
+        xs: &Tensor,
+        positions: &Tensor,
+        cu_seqlens_q: Option<&Tensor>,
+        seq_slots: &Tensor,
+        rotary_emb: &ScalingRotaryEmbedding,
+        key_cache: &Tensor,
+    ) -> Result<(Tensor, Tensor)> {
+        let rope = &rotary_emb.0;
+        attention_rs::qwen4::qsa_prepare_packed(
+            &self.index_qk_proj.forward(xs)?,
+            &self.q_norm,
+            &self.k_norm,
+            &rope.cos,
+            &rope.sin,
+            positions,
+            cu_seqlens_q,
+            seq_slots,
+            &self.pending_accumulator(key_cache)?,
+            self.indexer_heads,
+            self.indexer_kv_heads,
+            self.compress_ratio,
+            self.indexer_eps,
+            !rope.is_gpt_neox,
+        )
+    }
+
     fn prepare_decode_groups(
         &self,
         xs: &Tensor,
@@ -170,46 +209,9 @@ impl Qwen4QSAAttention {
         let block_tables = input_metadata.block_tables.as_ref().ok_or_else(|| {
             candle_core::Error::Msg("Qwen4 QSA decode requires device page tables".into())
         })?;
-        let width = (self.indexer_heads + self.indexer_kv_heads) * self.indexer_head_dim;
-        let qk = self.index_qk_proj.forward(xs)?;
-        if qk.dim(1)? != width {
-            candle_core::bail!("Qwen4 QSA index projection has unexpected width");
-        }
-        let q_width = self.indexer_heads * self.indexer_head_dim;
-        let q_raw = qk.narrow(1, 0, q_width)?;
-        let raw_keys = qk.narrow(1, q_width, self.indexer_kv_heads * self.indexer_head_dim)?;
-        let q_normed = self
-            .q_norm
-            .forward(&q_raw.reshape((token_count * self.indexer_heads, self.indexer_head_dim))?)?
-            .reshape((token_count, self.indexer_heads, self.indexer_head_dim))?;
-        let q_dummy = Tensor::zeros(
-            (token_count, 1, self.indexer_head_dim),
-            q_normed.dtype(),
-            xs.device(),
-        )?;
-        let (q_normed, _) = rotary_emb.apply_rotary_emb(&q_normed, &q_dummy, positions)?;
-
-        let raw_keys = raw_keys
-            .reshape((token_count, self.indexer_kv_heads, self.indexer_head_dim))?
-            .mean(1)?;
-        let side_cache = self.side_cache(key_cache, raw_keys.dtype())?;
-        let pending_accum = self.pending_accumulator(key_cache)?;
-        let (pooled, group_positions) = attention_rs::qwen4::qsa_update_decode_pending(
-            &raw_keys,
-            positions,
-            seq_slots,
-            &pending_accum,
-            self.compress_ratio,
-        )?;
-        let normalized = self.k_norm.forward(&pooled)?;
-        let k = normalized.reshape((token_count, 1, self.indexer_head_dim))?;
-        let k_dummy = Tensor::zeros(
-            (token_count, 1, self.indexer_head_dim),
-            normalized.dtype(),
-            normalized.device(),
-        )?;
-        let (_, k_rotated) = rotary_emb.apply_rotary_emb(&k_dummy, &k, &group_positions)?;
-        let compressed = k_rotated.reshape((token_count, self.indexer_head_dim))?;
+        let (q_normed, compressed) =
+            self.prepare_index_qk(xs, positions, None, seq_slots, rotary_emb, key_cache)?;
+        let side_cache = self.side_cache(key_cache, compressed.dtype())?;
         attention_rs::qwen4::qsa_store_groups_paged(
             &compressed,
             &side_cache,
@@ -382,49 +384,16 @@ impl Qwen4QSAAttention {
             );
         }
 
-        let width = (self.indexer_heads + self.indexer_kv_heads) * self.indexer_head_dim;
-        let qk = self.index_qk_proj.forward(xs)?;
-        if qk.dim(1)? != width {
-            candle_core::bail!("Qwen4 QSA index projection has unexpected width");
-        }
-        let q_width = self.indexer_heads * self.indexer_head_dim;
-        let q_raw = qk.narrow(1, 0, q_width)?;
-        let raw_keys = qk.narrow(1, q_width, self.indexer_kv_heads * self.indexer_head_dim)?;
-        let q_normed = self
-            .q_norm
-            .forward(&q_raw.reshape((token_count * self.indexer_heads, self.indexer_head_dim))?)?
-            .reshape((token_count, self.indexer_heads, self.indexer_head_dim))?;
-        let q_dummy = Tensor::zeros(
-            (token_count, 1, self.indexer_head_dim),
-            q_normed.dtype(),
-            device,
-        )?;
-        let (q_normed, _) = rotary_emb.apply_rotary_emb(&q_normed, &q_dummy, positions)?;
-        let raw_keys = raw_keys
-            .reshape((token_count, self.indexer_kv_heads, self.indexer_head_dim))?
-            .mean(1)?;
-
-        let side_cache = self.side_cache(key_cache, raw_keys.dtype())?;
-        let page_size = key_cache.dim(1)?;
-        let block_size = page_size;
-        let pending_accum = self.pending_accumulator(key_cache)?;
-        let (pooled, group_positions) = attention_rs::qwen4::qsa_update_prefill_pending(
-            &raw_keys,
+        let (q_normed, compressed) = self.prepare_index_qk(
+            xs,
             positions,
-            cu_seqlens_q,
+            Some(cu_seqlens_q),
             seq_slots,
-            &pending_accum,
-            self.compress_ratio,
+            rotary_emb,
+            key_cache,
         )?;
-        let normalized = self.k_norm.forward(&pooled)?;
-        let k = normalized.reshape((token_count, 1, self.indexer_head_dim))?;
-        let k_dummy = Tensor::zeros(
-            (token_count, 1, self.indexer_head_dim),
-            normalized.dtype(),
-            normalized.device(),
-        )?;
-        let (_, k_rotated) = rotary_emb.apply_rotary_emb(&k_dummy, &k, &group_positions)?;
-        let compressed = k_rotated.reshape((token_count, self.indexer_head_dim))?;
+        let side_cache = self.side_cache(key_cache, compressed.dtype())?;
+        let block_size = key_cache.dim(1)?;
         let block_tables = input_metadata.block_tables.as_ref().ok_or_else(|| {
             candle_core::Error::Msg("Qwen4 QSA requires device page tables".into())
         })?;

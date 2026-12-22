@@ -10,7 +10,9 @@ use crate::openai::models::layers::mlp::Mlp;
 use crate::openai::models::layers::moe::{
     FusedMoe, FusedMoeFp8, FusedMoeISQ, FusedMoeMxfp4, FusedMoeNvfp4, FusedMoeWNA16,
 };
-use crate::openai::models::layers::qwen4::{Qwen4HyperConnection, Qwen4QSAAttention};
+use crate::openai::models::layers::qwen4::{
+    ple::PlePrefixState, Qwen4HyperConnection, Qwen4QSAAttention,
+};
 use crate::openai::models::layers::rotary_emb::ScalingRotaryEmbedding;
 use crate::openai::models::layers::VarBuilderX;
 use crate::openai::models::linear::LinearX as Linear;
@@ -23,6 +25,7 @@ use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::Module;
 use parking_lot::{RwLock, RwLockWriteGuard};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -148,8 +151,9 @@ pub fn resolve_qwen4_layer_types(config: &Config) -> Vec<String> {
 // MoE dispatch (reused from qwen3_5_moe pattern)
 // =============================================================================
 
-enum MoeOrMlp {
+pub(super) enum MoeOrMlp {
     Dense(Mlp),
+    Gguf(super::quantized_qwen3_5_moe::FusedMoe),
     FusedMoe(FusedMoe),
     FusedMoeISQ(FusedMoeISQ),
     FusedMoeFp8(FusedMoeFp8),
@@ -162,6 +166,7 @@ impl MoeOrMlp {
     fn forward(&self, xs: &Tensor, is_prefill: bool) -> Result<Tensor> {
         match self {
             Self::Dense(m) => m.forward(xs),
+            Self::Gguf(m) => m.forward(xs, is_prefill),
             Self::FusedMoe(m) => m.forward(xs, is_prefill),
             Self::FusedMoeISQ(m) => m.forward(xs, is_prefill),
             Self::FusedMoeFp8(m) => m.forward(xs, is_prefill),
@@ -176,7 +181,7 @@ impl MoeOrMlp {
 // Attention type: QSA sparse attention or GatedDeltaNet
 // =============================================================================
 
-enum Qwen4AttnType {
+pub(super) enum Qwen4AttnType {
     QSAAttention(Qwen4QSAAttention),
     LinearAttention(GatedDeltaNet),
 }
@@ -186,13 +191,13 @@ enum Qwen4AttnType {
 // =============================================================================
 
 pub struct Qwen4DecoderLayer {
-    attn: Qwen4AttnType,
-    mlp: MoeOrMlp,
-    shared_gate: Option<Linear>,
-    shared_expert: Option<Mlp>,
-    attn_hyper_connection: Qwen4HyperConnection,
-    mlp_hyper_connection: Qwen4HyperConnection,
-    ple: Option<crate::openai::models::layers::qwen4::Qwen4Ple>,
+    pub(super) attn: Qwen4AttnType,
+    pub(super) mlp: MoeOrMlp,
+    pub(super) shared_gate: Option<Linear>,
+    pub(super) shared_expert: Option<Mlp>,
+    pub(super) attn_hyper_connection: Qwen4HyperConnection,
+    pub(super) mlp_hyper_connection: Qwen4HyperConnection,
+    pub(super) ple: Option<crate::openai::models::layers::qwen4::Qwen4Ple>,
 }
 
 impl Qwen4DecoderLayer {
@@ -474,6 +479,8 @@ pub struct Qwen4ForCausalLM {
     rotary_emb: Arc<ScalingRotaryEmbedding>,
     lm_head: VocabParallelLinear,
     mamba_cache: RwLock<MambaCache>,
+    // Shares the GDN prefix lifetime, including device eviction and CPU spill.
+    ple_prefixes: RwLock<HashMap<u64, Vec<PlePrefixState>>>,
     device: Device,
     config: Config,
     dtype: DType,
@@ -693,7 +700,7 @@ impl Qwen4ForCausalLM {
         }
         let qwen4 = resolve_qwen4_config(&model_config)?;
         let hc_count = qwen4.hc_count;
-        let hc_hidden_size = hc_count * model_config.hidden_size;
+
         let embed_tokens = embedding(
             model_config.vocab_size,
             model_config.hidden_size,
@@ -787,7 +794,36 @@ impl Qwen4ForCausalLM {
             )?
         };
 
-        let num_gdn_layers = gdn_layer_idx;
+        Self::from_parts(
+            model_config,
+            comm,
+            dtype,
+            device,
+            embed_tokens,
+            layers,
+            hyper_connection_mixer,
+            rotary_emb,
+            lm_head,
+            hc_count,
+            gdn_layer_idx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_parts(
+        model_config: Config,
+        comm: Rc<Comm>,
+        dtype: DType,
+        device: &Device,
+        embed_tokens: candle_nn::Embedding,
+        layers: Vec<Qwen4DecoderLayer>,
+        hyper_connection_mixer: Qwen4HyperConnection,
+        rotary_emb: Arc<ScalingRotaryEmbedding>,
+        lm_head: VocabParallelLinear,
+        hc_count: usize,
+        num_gdn_layers: usize,
+    ) -> Result<Self> {
+        let hc_hidden_size = hc_count * model_config.hidden_size;
         let vocab_size = model_config.vocab_size;
         let hybrid = resolve_qwen3_hybrid_config(&model_config);
         let world_size = comm.world_size();
@@ -833,6 +869,7 @@ impl Qwen4ForCausalLM {
             rotary_emb,
             lm_head,
             mamba_cache: RwLock::new(mamba_cache),
+            ple_prefixes: RwLock::new(HashMap::new()),
             device: device.clone(),
             config: model_config,
             dtype,
@@ -1342,7 +1379,11 @@ impl Qwen4ForCausalLM {
     }
 
     pub fn set_mamba_prefix_cache_capacity(&self, capacity: usize) {
-        self.mamba_cache.write().set_prefix_cache_capacity(capacity);
+        let mut cache = self.mamba_cache.write();
+        cache.set_prefix_cache_capacity(capacity);
+        self.ple_prefixes
+            .write()
+            .retain(|hash, _| cache.has_prefix_state(*hash));
     }
 
     pub fn capture_mamba_prefix_state(
@@ -1351,24 +1392,56 @@ impl Qwen4ForCausalLM {
         hash: u64,
         preserve: bool,
     ) -> Result<bool> {
-        self.mamba_cache
-            .write()
-            .capture_prefix_state(seq_id, hash, preserve)
+        let mut cache = self.mamba_cache.write();
+        let Some(slot) = cache.get_slot(seq_id) else {
+            return Ok(false);
+        };
+        let snapshots = self
+            .layers
+            .iter()
+            .filter_map(|layer| layer.ple.as_ref())
+            .map(|ple| ple.capture_prefix(slot))
+            .collect::<Result<Vec<_>>>()?;
+        if !cache.capture_prefix_state(seq_id, hash, preserve)? {
+            return Ok(false);
+        }
+        let mut prefixes = self.ple_prefixes.write();
+        prefixes.retain(|hash, _| cache.has_prefix_state(*hash));
+        prefixes.insert(hash, snapshots);
+        Ok(true)
     }
 
     pub fn has_mamba_prefix_state(&self, hash: u64) -> bool {
-        self.mamba_cache.write().has_prefix_state(hash)
+        self.mamba_cache.read().has_prefix_state(hash)
+            && self.ple_prefixes.read().contains_key(&hash)
     }
 
     pub fn remove_mamba_prefix_state(&self, hash: u64) -> bool {
         let mut cache = self.mamba_cache.write();
         let existed = cache.has_prefix_state(hash);
         cache.remove_prefix_state(hash);
+        self.ple_prefixes.write().remove(&hash);
         existed
     }
 
     pub fn restore_mamba_prefix_state(&self, seq_id: usize, hash: u64) -> Result<bool> {
-        self.mamba_cache.write().restore_prefix_state(seq_id, hash)
+        let mut cache = self.mamba_cache.write();
+        let prefixes = self.ple_prefixes.read();
+        let (Some(slot), Some(snapshots)) = (cache.get_slot(seq_id), prefixes.get(&hash)) else {
+            return Ok(false);
+        };
+        if !cache.restore_prefix_state(seq_id, hash)? {
+            return Ok(false);
+        }
+        for (ple, state) in self
+            .layers
+            .iter()
+            .filter_map(|layer| layer.ple.as_ref())
+            .zip(snapshots)
+        {
+            ple.restore_prefix(slot, state)?;
+        }
+        Ok(true)
     }
 
     pub fn mtp_rollback_mamba(&self, seq_id: usize, keep_tokens: usize) -> Result<bool> {
@@ -1399,6 +1472,7 @@ impl Qwen4ForCausalLM {
 
     pub fn reset_mamba_cache(&self) -> Result<()> {
         self.mamba_cache.write().reset_all()?;
+        self.ple_prefixes.write().clear();
         self.reset_ple_state()
     }
 

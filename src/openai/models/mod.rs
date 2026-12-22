@@ -24,13 +24,14 @@ pub mod quantized_qwen;
 pub mod quantized_qwen3_5;
 pub mod quantized_qwen3_5_moe;
 pub mod quantized_qwen3_moe;
+mod quantized_qwen4;
 pub mod qwen;
 pub mod qwen3_5;
 pub mod qwen3_5_moe;
 pub mod qwen3_5_mtp;
 pub mod qwen3_moe;
-pub mod qwen4;
 pub mod qwen3_vl;
+pub mod qwen4;
 pub mod stable_lm;
 pub mod utils;
 pub mod yi;
@@ -1147,7 +1148,9 @@ pub fn resolve_qwen3_hybrid_config(config: &Config) -> Qwen3HybridConfig {
     let conv_kernel_size = raw_cfg.conv_kernel_size.unwrap_or(4);
 
     Qwen3HybridConfig {
-        gate_sigmoid: raw_cfg.output_gate_type.as_deref()
+        gate_sigmoid: raw_cfg
+            .output_gate_type
+            .as_deref()
             .is_some_and(|gate| gate.eq_ignore_ascii_case("sigmoid")),
         layer_types,
         conv_kernel_size,

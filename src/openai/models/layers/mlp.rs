@@ -38,6 +38,19 @@ pub struct Mlp {
 }
 
 impl Mlp {
+    pub(in crate::openai::models) fn from_projections(
+        gate_proj: TensorParallelColumnLinear,
+        up_proj: TensorParallelColumnLinear,
+        down_proj: TensorParallelRowLinear,
+        act_fn: candle_nn::Activation,
+    ) -> Self {
+        Self {
+            gate_up_proj: GateUpProjection::Separate { gate_proj, up_proj },
+            down_proj,
+            act_fn,
+        }
+    }
+
     /// Merge two independently-loaded NVFP4 gate/up projections into a single
     /// fused GEMM (sglang-style). Byte-concatenates the FP4 blocks and E4M3
     /// block scales and carries the per-half weight global scales in

@@ -17,13 +17,30 @@ use candle_nn::RmsNorm;
 
 use std::sync::Arc;
 
-enum QkvProjection {
+pub(in crate::openai::models) enum QkvProjection {
     Separate {
         q_proj: TensorParallelColumnLinear,
         k_proj: TensorParallelColumnLinear,
         v_proj: TensorParallelColumnLinear,
     },
     Packed(MergedParallelColumnLinear),
+}
+
+/// Projection and normalization weights already split for the local rank.
+pub(in crate::openai::models) struct AttentionParts {
+    pub qkv_proj: QkvProjection,
+    pub o_proj: TensorParallelRowLinear,
+    pub q_norm: Option<RmsNorm>,
+    pub k_norm: Option<RmsNorm>,
+    pub q_norm_dtype: DType,
+    pub full_dim_qk_norm: bool,
+    pub attn_output_gate: bool,
+    pub attention_heads: usize,
+    pub kv_heads: usize,
+    pub qk_l2_norm: bool,
+    pub v_norm_eps: Option<f64>,
+    pub attention_scale: Option<f32>,
+    pub sliding_window: Option<usize>,
 }
 
 pub struct Attention {
@@ -610,6 +627,54 @@ impl Attention {
         assert!(cfg.num_attention_heads % comm.world_size() == 0);
 
         let attention_heads = cfg.num_attention_heads / comm.world_size();
+        Self::from_parts(
+            cfg,
+            vb.device(),
+            vb.dtype(),
+            rotary_emb,
+            AttentionParts {
+                qkv_proj,
+                o_proj,
+                q_norm,
+                k_norm,
+                q_norm_dtype,
+                full_dim_qk_norm,
+                attn_output_gate,
+                attention_heads,
+                kv_heads,
+                qk_l2_norm,
+                v_norm_eps,
+                attention_scale,
+                sliding_window,
+            },
+        )
+    }
+
+    pub(in crate::openai::models) fn from_parts(
+        cfg: &Config,
+        device: &Device,
+        dtype: DType,
+        rotary_emb: Arc<ScalingRotaryEmbedding>,
+        parts: AttentionParts,
+    ) -> Result<Self> {
+        let head_dim = cfg
+            .head_dim
+            .unwrap_or(cfg.hidden_size / cfg.num_attention_heads);
+        let AttentionParts {
+            qkv_proj,
+            o_proj,
+            q_norm,
+            k_norm,
+            q_norm_dtype,
+            full_dim_qk_norm,
+            attn_output_gate,
+            attention_heads,
+            kv_heads,
+            qk_l2_norm,
+            v_norm_eps,
+            attention_scale,
+            sliding_window,
+        } = parts;
         Ok(Self {
             qkv_proj,
             o_proj,
@@ -625,12 +690,12 @@ impl Attention {
                 attention_scale.unwrap_or(1. / ((head_dim as f32).sqrt())),
                 Some(kv_heads),
                 sliding_window,
-                vb.device().clone(),
+                device.clone(),
                 None,
                 cfg.kvcache_dtype.is_fp8_keys(),
             )?,
             softcapping: cfg.attn_logit_softcapping,
-            dtype: vb.dtype(),
+            dtype,
             attn_output_gate,
             full_dim_qk_norm,
             qk_l2_norm,

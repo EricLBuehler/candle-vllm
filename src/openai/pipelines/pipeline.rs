@@ -49,8 +49,8 @@ use crate::{
             qwen3_5_moe::Qwen3_5MoE,
             qwen3_5_mtp::Qwen3_5MtpHead,
             qwen3_moe::Qwen3MoE,
-            qwen4::Qwen4ForCausalLM,
             qwen3_vl::{Qwen3TextModel, Qwen3VLForConditionalGeneration},
+            qwen4::Qwen4ForCausalLM,
             stable_lm::StableLM,
             yi::Yi,
             Config,
@@ -861,6 +861,7 @@ impl DefaultLoader {
                         | "qwen3moe"
                         | "qwen35"
                         | "qwen35moe"
+                        | "qwen4exp"
                         | "glm4"
                         | "glm-dsa"
                         | "deepseek2"
@@ -1094,6 +1095,18 @@ impl DefaultLoader {
                         )
                     }
                 }
+                "qwen4exp" => {
+                    let model = Qwen4ForCausalLM::from_gguf(
+                        &vb,
+                        dtype,
+                        kv_cache_dtype,
+                        gguf_comm.clone(),
+                        decoder_nlayers,
+                        Arc::clone(&reporter),
+                    )?;
+                    let cfg = model.get_config().clone();
+                    (LLMModel::Qwen4(Arc::new(model)), cfg, SeparatorStyle::Qwen)
+                }
                 "qwen35moe" => {
                     let model = GGUFQWen3_5MoE::from_gguf(
                         &vb,
@@ -1280,9 +1293,12 @@ impl DefaultLoader {
                 "Qwen3_5ForCausalLM" | "Qwen3_5ForConditionalGeneration" => {
                     Qwen3_5::load_config(&cfile, isq.clone())?
                 }
-                "Qwen4ExpForCausalLM" | "Qwen4ExpForConditionalGeneration"
-                | "Qwen4ForCausalLM" | "Qwen4ForConditionalGeneration"
-                | "Qwen4MoeForCausalLM" | "Qwen4MoeForConditionalGeneration" => {
+                "Qwen4ExpForCausalLM"
+                | "Qwen4ExpForConditionalGeneration"
+                | "Qwen4ForCausalLM"
+                | "Qwen4ForConditionalGeneration"
+                | "Qwen4MoeForCausalLM"
+                | "Qwen4MoeForConditionalGeneration" => {
                     Qwen4ForCausalLM::load_config(&cfile, isq.clone())?
                 }
                 "Qwen2MoeForCausalLM"
@@ -1402,7 +1418,13 @@ impl DefaultLoader {
                 .saturating_mul(speculative_tokens.saturating_add(1));
 
             // Raw JSON duplicates the parsed fields and includes the full quantization skip list.
-            info!("Model {:?}", Config { extra_config_json: None, ..config.clone() });
+            info!(
+                "Model {:?}",
+                Config {
+                    extra_config_json: None,
+                    ..config.clone()
+                }
+            );
 
             info!("Loading {} model.", arch);
             let handle = progress_worker(
@@ -2072,6 +2094,11 @@ impl DefaultLoader {
                         context_length: _,
                         chat_template,
                     } = get_gguf_info(&content).unwrap();
+                    let chat_template = if matches!(&model, LLMModel::Qwen4(_)) {
+                        Some(QWEN4_FALLBACK_CHAT_TEMPLATE.to_string())
+                    } else {
+                        chat_template
+                    };
                     (
                         tokenizer,
                         chat_template,
@@ -2452,7 +2479,8 @@ impl DefaultPipeline {
                     }
                     LLMModel::Qwen4(model) => {
                         let _guard = model.lock_mamba_cache_for_graph();
-                        self.capturer.replay(&input_tokens, &input_positions, &input_metadata)
+                        self.capturer
+                            .replay(&input_tokens, &input_positions, &input_metadata)
                     }
                     LLMModel::Qwen3VL(model) => {
                         if let Some(_guard) = model.lock_mamba_cache_for_graph() {
@@ -2502,7 +2530,9 @@ impl DefaultPipeline {
             LLMModel::Qwen3_5(qwen) => {
                 qwen.forward(&input_tokens, input_positions, kv_cache, input_metadata)
             }
-            LLMModel::Qwen4(qwen) => qwen.forward(&input_tokens, input_positions, kv_cache, input_metadata),
+            LLMModel::Qwen4(qwen) => {
+                qwen.forward(&input_tokens, input_positions, kv_cache, input_metadata)
+            }
             LLMModel::Qwen3_5MoE(qwen) => {
                 qwen.forward(&input_tokens, input_positions, kv_cache, input_metadata)
             }
@@ -2899,7 +2929,9 @@ impl DefaultPipeline {
             LLMModel::Qwen3_5(qwen3_5) => {
                 qwen3_5.forward_embedding(&input_tokens, input_positions, kv_cache, input_metadata)
             }
-            LLMModel::Qwen4(qwen4) => qwen4.forward_embedding(&input_tokens, input_positions, kv_cache, input_metadata),
+            LLMModel::Qwen4(qwen4) => {
+                qwen4.forward_embedding(&input_tokens, input_positions, kv_cache, input_metadata)
+            }
             LLMModel::Qwen3_5MoE(qwen3_5_moe) => qwen3_5_moe.forward_embedding(
                 &input_tokens,
                 input_positions,

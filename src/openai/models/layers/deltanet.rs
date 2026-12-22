@@ -13,7 +13,7 @@ use attention_rs::InputMetadata;
 use candle_core::{DType, Result, Tensor};
 use std::rc::Rc;
 
-enum GdnProjection {
+pub(in crate::openai::models) enum GdnProjection {
     // Qwen3Next: in_proj_qkvz + in_proj_ba
     FusedQkvzBa {
         in_proj_qkvz: TensorParallelColumnLinear,
@@ -40,6 +40,17 @@ struct ProjectedGdnInputs {
     z: Tensor,
     b: Tensor,
     a: Tensor,
+}
+
+pub(in crate::openai::models) struct GdnWeights {
+    pub projection: GdnProjection,
+    pub out_proj: TensorParallelRowLinear,
+    pub conv_weight: Tensor,
+    pub conv_bias: Option<Tensor>,
+    pub a_log: Tensor,
+    pub dt_bias: Tensor,
+    pub gdn_norm_weight: Tensor,
+    pub gdn_norm_bias: Option<Tensor>,
 }
 
 pub struct GatedDeltaNet {
@@ -569,13 +580,6 @@ impl GatedDeltaNet {
 
         let is_quantized = config.quantization_config.is_some();
         let dtype = vb.dtype();
-        let kernel_dtype = if config.is_f16_mode {
-            DType::F32
-        } else {
-            dtype
-        };
-        let projection_dtype = dtype;
-
         let num_v_heads = num_v_heads_global / world_size;
         let num_k_heads = num_k_heads_global / world_size;
         let head_k_dim = hybrid.key_head_dim;
@@ -584,7 +588,6 @@ impl GatedDeltaNet {
         let value_dim_global = num_v_heads_global * head_v_dim;
         let key_dim = num_k_heads * head_k_dim;
         let value_dim = num_v_heads * head_v_dim;
-        let kv_group_size = num_v_heads / num_k_heads;
         let conv_kernel_size = hybrid.conv_kernel_size;
         let conv_dim_global = key_dim_global * 2 + value_dim_global;
 
@@ -661,7 +664,61 @@ impl GatedDeltaNet {
             .ok()
             .map(|b| b.to_dtype(DType::F32))
             .transpose()?;
-        let scale = 1.0f64 / (head_k_dim as f64).sqrt();
+        Self::from_weights(
+            config,
+            gdn_layer_idx,
+            dtype,
+            world_size,
+            &hybrid,
+            GdnWeights {
+                projection,
+                out_proj,
+                conv_weight,
+                conv_bias,
+                a_log,
+                dt_bias,
+                gdn_norm_weight,
+                gdn_norm_bias,
+            },
+            mtp_enabled,
+        )
+    }
+
+    pub(in crate::openai::models) fn from_weights(
+        config: &Config,
+        gdn_layer_idx: usize,
+        projection_dtype: DType,
+        world_size: usize,
+        hybrid: &crate::openai::models::Qwen3HybridConfig,
+        weights: GdnWeights,
+        mtp_enabled: bool,
+    ) -> Result<Self> {
+        let GdnWeights {
+            projection,
+            out_proj,
+            conv_weight,
+            conv_bias,
+            a_log,
+            dt_bias,
+            gdn_norm_weight,
+            gdn_norm_bias,
+        } = weights;
+        let head_k_dim = hybrid.key_head_dim;
+        let head_v_dim = hybrid.value_head_dim;
+        let num_k_heads = hybrid.num_k_heads / world_size;
+        let num_v_heads = hybrid.num_v_heads / world_size;
+        let key_dim = num_k_heads * head_k_dim;
+        let value_dim = num_v_heads * head_v_dim;
+        let conv_kernel_size = hybrid.conv_kernel_size;
+        let kernel_dtype = if config.is_f16_mode {
+            DType::F32
+        } else {
+            projection_dtype
+        };
+        // The CUDA convolution interprets weight and bias pointers using the
+        // input dtype. F16 projections are promoted to F32 before convolution.
+        let conv_weight = conv_weight.to_dtype(kernel_dtype)?;
+        let conv_bias = conv_bias.map(|b| b.to_dtype(kernel_dtype)).transpose()?;
         let d_conv = key_dim * 2 + value_dim;
         let (conv_mtp_state, recurrent_mtp_state) = if mtp_enabled {
             // A verify batch can contain one speculative block per active
@@ -672,12 +729,12 @@ impl GatedDeltaNet {
                 Some(Tensor::zeros(
                     (max_verify_tokens, d_conv, conv_kernel_size - 1),
                     kernel_dtype,
-                    vb.device(),
+                    conv_weight.device(),
                 )?),
                 Some(Tensor::zeros(
                     (max_verify_tokens, num_v_heads, head_k_dim, head_v_dim),
                     DType::F32,
-                    vb.device(),
+                    conv_weight.device(),
                 )?),
             )
         } else {
@@ -699,10 +756,10 @@ impl GatedDeltaNet {
             head_v_dim,
             key_dim,
             value_dim,
-            kv_group_size,
+            kv_group_size: num_v_heads / num_k_heads,
             gdn_layer_idx,
             rms_norm_eps: config.rms_norm_eps,
-            scale,
+            scale: 1. / (head_k_dim as f64).sqrt(),
             kernel_dtype,
             projection_dtype,
             gate_sigmoid: hybrid.gate_sigmoid,

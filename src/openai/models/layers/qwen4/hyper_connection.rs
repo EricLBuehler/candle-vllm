@@ -84,7 +84,7 @@ impl Qwen4HyperConnection {
         } else {
             None
         };
-        Ok(Self {
+        Ok(Self::from_parts(
             hc_count,
             hidden_size,
             hc_norm_weight,
@@ -92,7 +92,27 @@ impl Qwen4HyperConnection {
             input_mix_weight_up,
             block_inject_weight,
             rms_norm_eps,
-        })
+        ))
+    }
+
+    pub(in crate::openai::models) fn from_parts(
+        hc_count: usize,
+        hidden_size: usize,
+        hc_norm_weight: Tensor,
+        input_mix_weight_down: Linear,
+        input_mix_weight_up: Linear,
+        block_inject_weight: Option<Linear>,
+        rms_norm_eps: f64,
+    ) -> Self {
+        Self {
+            hc_count,
+            hidden_size,
+            hc_norm_weight,
+            input_mix_weight_down,
+            input_mix_weight_up,
+            block_inject_weight,
+            rms_norm_eps,
+        }
     }
 
     /// Read: collapse hc branches to block input.

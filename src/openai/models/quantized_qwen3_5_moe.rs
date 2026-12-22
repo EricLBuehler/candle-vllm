@@ -48,7 +48,7 @@ impl Mlp {
     }
 }
 
-struct FusedMoe {
+pub(crate) struct FusedMoe {
     gate: QMatMul,
     gate_experts: Arc<QTensor>,
     up_experts: Arc<QTensor>,
@@ -69,8 +69,53 @@ struct FusedMoe {
 }
 
 impl FusedMoe {
+    pub(crate) fn load(
+        vb: &QVarBuilder,
+        prefix: &str,
+        moe_cfg: &QwenMoEConfig,
+        dtype: DType,
+        comm: Rc<Comm>,
+    ) -> Result<Self> {
+        let rank = comm.rank();
+        let world_size = comm.world_size();
+        let prefix_vb = vb.pp(prefix);
+        let gate = prefix_vb.get_no_shape("ffn_gate_inp.weight")?;
+        let gate_experts =
+            prefix_vb.get_sharded_no_shape("ffn_gate_exps.weight", 1, rank, world_size)?;
+        let up_experts =
+            prefix_vb.get_sharded_no_shape("ffn_up_exps.weight", 1, rank, world_size)?;
+        let down_experts =
+            prefix_vb.get_sharded_no_shape("ffn_down_exps.weight", 2, rank, world_size)?;
+        let bias = try_load_e_score_correction_bias(
+            vb,
+            prefix,
+            moe_cfg.num_experts.unwrap_or(0),
+            vb.device(),
+        );
+        let moe = FusedMoe {
+            gate: QMatMul::from_arc(gate)?,
+            gate_experts,
+            up_experts,
+            down_experts,
+            act: candle_nn::Activation::Silu,
+            norm_topk_prob: moe_cfg.norm_topk_prob,
+            routed_scaling_factor: moe_cfg.routed_scaling_factor,
+            num_experts_per_tok: moe_cfg.num_experts_per_tok,
+            e_score_correction_bias: bias,
+            #[cfg(feature = "nccl")]
+            all_reduce: if world_size > 1 {
+                Some(AllReduce::new(comm.clone()))
+            } else {
+                None
+            },
+            dtype,
+            world_size,
+        };
+        Ok(moe)
+    }
+
     #[allow(unused_mut, unused_variables)]
-    fn forward(&self, xs: &Tensor, is_prefill: bool) -> Result<Tensor> {
+    pub(super) fn forward(&self, xs: &Tensor, is_prefill: bool) -> Result<Tensor> {
         let (num_tokens, hidden_dim) = xs.dims2()?;
         let original_dtype = xs.dtype();
         let xs = if xs.dtype() != DType::F32 {
@@ -481,39 +526,7 @@ impl GGUFQWen3_5MoE {
                 && (moe_cfg.num_experts.unwrap_or(0) > 0
                     && (layer_idx + 1) % moe_cfg.decoder_sparse_step.unwrap_or(1) == 0)
             {
-                let prefix_vb = vb.pp(&prefix);
-                let gate = prefix_vb.get_no_shape("ffn_gate_inp.weight")?;
-                let gate_experts =
-                    prefix_vb.get_sharded_no_shape("ffn_gate_exps.weight", 1, rank, world_size)?;
-                let up_experts =
-                    prefix_vb.get_sharded_no_shape("ffn_up_exps.weight", 1, rank, world_size)?;
-                let down_experts =
-                    prefix_vb.get_sharded_no_shape("ffn_down_exps.weight", 2, rank, world_size)?;
-                let bias = try_load_e_score_correction_bias(
-                    vb,
-                    &prefix,
-                    moe_cfg.num_experts.unwrap_or(0),
-                    device,
-                );
-                let moe = FusedMoe {
-                    gate: QMatMul::from_arc(gate)?,
-                    gate_experts,
-                    up_experts,
-                    down_experts,
-                    act: candle_nn::Activation::Silu,
-                    norm_topk_prob: moe_cfg.norm_topk_prob,
-                    routed_scaling_factor: moe_cfg.routed_scaling_factor,
-                    num_experts_per_tok: moe_cfg.num_experts_per_tok,
-                    e_score_correction_bias: bias,
-                    #[cfg(feature = "nccl")]
-                    all_reduce: if world_size > 1 {
-                        Some(AllReduce::new(comm.clone()))
-                    } else {
-                        None
-                    },
-                    dtype,
-                    world_size,
-                };
+                let moe = FusedMoe::load(vb, &prefix, &moe_cfg, dtype, comm.clone())?;
                 MoeOrMlp::FusedMoe(moe)
             } else {
                 let mlp = {
