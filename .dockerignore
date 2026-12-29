@@ -20,5 +20,5 @@ target/
 # Logs / temp
 **/*.log
 tmp/
-/Cargo.lock
 *.lock
+!/Cargo.lock

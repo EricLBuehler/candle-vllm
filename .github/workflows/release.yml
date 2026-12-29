@@ -27,6 +27,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Check locked tokenizer dependency
+        run: cargo tree --locked -i tokenizers
       - name: Detect version change in Cargo.toml
         id: version
         run: |
@@ -69,19 +71,15 @@ jobs:
           - sm: "70"
             sm_name: sm70
             cuda_version: "12.6.3"
-            features: "cuda,nccl"
           - sm: "75"
             sm_name: sm75
             cuda_version: "12.6.3"
-            features: "cuda,nccl"
           - sm: "80"
             sm_name: sm80
             cuda_version: "12.6.3"
-            features: "cuda,nccl,flashinfer,cutlass"
           - sm: "89"
             sm_name: sm89
             cuda_version: "12.6.3"
-            features: "cuda,nccl,flashinfer,cutlass"
     container:
       image: docker.io/nvidia/cuda:${{ matrix.cuda_version }}-cudnn-devel-ubuntu20.04
     env:
@@ -117,31 +115,12 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - name: Install cargo-deb
+      - name: Build and package CUDA binary
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
         run: |
           . "$HOME/.cargo/env"
-          cargo install cargo-deb
-
-      - name: Build candle-vllm binary
-        run: |
-          . "$HOME/.cargo/env"
-          cargo build --release --features "${{ matrix.features }}"
-
-      - name: Bundle runtime libraries with binary
-        run: bash .github/scripts/bundle-binary-libs.sh target/release/candle-vllm target/release/lib
-
-      - name: Package deb
-        run: |
-          . "$HOME/.cargo/env"
-          cargo deb --no-build --output "dist/candle-vllm-linux-x64-${{ matrix.sm_name }}.deb"
-
-      - name: Package tar.gz
-        run: |
-          mkdir -p dist/candle-vllm
-          cp target/release/candle-vllm dist/candle-vllm/candle-vllm
-          cp -a target/release/lib dist/candle-vllm/lib
-          tar -C dist/candle-vllm -czf "dist/candle-vllm-${{ needs.validate.outputs.version }}-linux-x64-${{ matrix.sm_name }}.tar.gz" candle-vllm lib
-          rm -rf dist/candle-vllm
+          bash .github/scripts/package-cuda.sh
 
       - uses: actions/upload-artifact@v4
         with:
@@ -167,15 +146,12 @@ jobs:
           - sm: "90"
             sm_name: sm90
             cuda_version: "13.0.0"
-            features: "cuda,nccl,flashinfer,cutlass"
           - sm: "100"
             sm_name: sm100
             cuda_version: "13.0.0"
-            features: "cuda,nccl,flashinfer,cutlass"
           - sm: "120"
             sm_name: sm120
             cuda_version: "13.0.0"
-            features: "cuda,nccl,flashinfer,cutlass"
     container:
       image: docker.io/nvidia/cuda:${{ matrix.cuda_version }}-cudnn-devel-ubuntu22.04
     env:
@@ -203,31 +179,12 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - name: Install cargo-deb
+      - name: Build and package CUDA binary
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
         run: |
           . "$HOME/.cargo/env"
-          cargo install cargo-deb
-
-      - name: Build candle-vllm binary
-        run: |
-          . "$HOME/.cargo/env"
-          cargo build --release --features "${{ matrix.features }}"
-
-      - name: Bundle runtime libraries with binary
-        run: bash .github/scripts/bundle-binary-libs.sh target/release/candle-vllm target/release/lib
-
-      - name: Package deb
-        run: |
-          . "$HOME/.cargo/env"
-          cargo deb --no-build --output "dist/candle-vllm-linux-x64-${{ matrix.sm_name }}.deb"
-
-      - name: Package tar.gz
-        run: |
-          mkdir -p dist/candle-vllm
-          cp target/release/candle-vllm dist/candle-vllm/candle-vllm
-          cp -a target/release/lib dist/candle-vllm/lib
-          tar -C dist/candle-vllm -czf "dist/candle-vllm-${{ needs.validate.outputs.version }}-linux-x64-${{ matrix.sm_name }}.tar.gz" candle-vllm lib
-          rm -rf dist/candle-vllm
+          bash .github/scripts/package-cuda.sh
 
       - uses: actions/upload-artifact@v4
         with:
@@ -255,7 +212,7 @@ jobs:
           targets: aarch64-apple-darwin
 
       - name: Build candle-vllm binary
-        run: cargo build --release --target aarch64-apple-darwin --features "metal"
+        run: cargo build --locked --release --target aarch64-apple-darwin --features "metal"
 
       - name: Package tar.gz
         run: |
@@ -279,10 +236,16 @@ jobs:
     needs: [validate, cuda-x64, cuda, metal]
     if: needs.validate.outputs.changed == 'true'
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+
+      - name: Verify release packages
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: bash .github/scripts/verify-release.sh dist main
 
       - name: Generate SHA256SUMS
         run: |

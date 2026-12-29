@@ -7,8 +7,8 @@ libpagedattention.a
 *.gz
 kernels/src/lib.rs
 *.log
-/Cargo.lock
 *.lock
+!/Cargo.lock
 CLAUDE.md
 AGENTS.md
 .claude/

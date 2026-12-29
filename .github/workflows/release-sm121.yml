@@ -32,6 +32,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Check locked tokenizer dependency
+        run: cargo tree --locked -i tokenizers
       - name: Detect version change in Cargo.toml
         id: version
         run: |
@@ -88,31 +90,12 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - name: Install cargo-deb
+      - name: Build and package CUDA binary
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
         run: |
           . "$HOME/.cargo/env"
-          cargo install cargo-deb
-
-      - name: Build candle-vllm binary
-        run: |
-          . "$HOME/.cargo/env"
-          cargo build --release --features "cuda,nccl,flashinfer,cutlass"
-
-      - name: Bundle runtime libraries with binary
-        run: bash .github/scripts/bundle-binary-libs.sh target/release/candle-vllm target/release/lib
-
-      - name: Package deb
-        run: |
-          . "$HOME/.cargo/env"
-          cargo deb --no-build --output "dist/candle-vllm-linux-arm64-sm121.deb"
-
-      - name: Package tar.gz
-        run: |
-          mkdir -p dist/candle-vllm
-          cp target/release/candle-vllm dist/candle-vllm/candle-vllm
-          cp -a target/release/lib dist/candle-vllm/lib
-          tar -C dist/candle-vllm -czf "dist/candle-vllm-${{ needs.validate.outputs.version }}-linux-arm64-sm121.tar.gz" candle-vllm lib
-          rm -rf dist/candle-vllm
+          bash .github/scripts/package-cuda.sh
 
       - uses: actions/upload-artifact@v4
         with:
@@ -130,10 +113,16 @@ jobs:
     needs: [validate, build-sm121]
     if: needs.validate.outputs.changed == 'true'
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: candle-vllm-cuda-sm121
           path: dist
+
+      - name: Verify release packages
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: bash .github/scripts/verify-release.sh dist sm121
 
       - name: Generate SHA256SUMS for SM121
         run: |
