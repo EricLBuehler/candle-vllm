@@ -1424,6 +1424,7 @@ impl QuantizedAttention {
             y
         };
 
+        #[cfg_attr(not(feature = "nccl"), allow(unused_mut))]
         let mut y = qmatmul_forward(&self.attention_wo, &y.to_dtype(DType::F32)?)?;
         #[cfg(feature = "nccl")]
         if let Some(all_reduce) = &self.all_reduce {
@@ -1545,6 +1546,7 @@ impl QuantizedAttention {
             y
         };
 
+        #[cfg_attr(not(feature = "nccl"), allow(unused_mut))]
         let mut y = qmatmul_forward(&self.attention_wo, &y.to_dtype(DType::F32)?)?;
         #[cfg(feature = "nccl")]
         if let Some(all_reduce) = &self.all_reduce {

@@ -28,6 +28,7 @@ use crate::openai::distributed::shard;
 use attention_rs::gguf_linear::gguf_iq_matmul;
 #[cfg(feature = "cuda")]
 use attention_rs::gguf_linear::gguf_matmul;
+#[cfg(feature = "cuda")]
 use attention_rs::gguf_linear::is_iq_gguf_dtype;
 #[cfg(feature = "cuda")]
 use attention_rs::gguf_linear::is_native_gguf_dtype;

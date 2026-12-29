@@ -1377,7 +1377,11 @@ impl Qwen4Ple {
             .state
             .lock()
             .map_err(|e| candle_core::Error::wrap(format!("PLE state lock poisoned: {e}")))?;
-        st.conv_state.zero_()?;
+        if st.conv_state.device().is_cuda() {
+            st.conv_state.zero_()?;
+        } else {
+            st.conv_state = st.conv_state.zeros_like()?;
+        }
         for ctx in &mut st.ctx {
             ctx.fill(self.eos_token_id);
         }

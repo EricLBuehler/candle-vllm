@@ -2759,6 +2759,8 @@ impl DefaultPipeline {
                 model.prepare_verify_graph(seq_id, ids, start)?;
             }
         }
+        #[cfg(not(all(feature = "cuda", feature = "graph")))]
+        let _ = (seq_id, start);
         let _mode = set_linear_is_prefill(true);
         let (logits, taps) = self.forward_dflash_verify(
             Tensor::new(ids, self.device())?,
@@ -2830,8 +2832,10 @@ impl DefaultPipeline {
         max_verify_len: usize,
     ) -> Result<()> {
         match &self.model {
+            #[cfg(not(all(feature = "cuda", feature = "graph")))]
+            LLMModel::Qwen4(_) => Ok(()),
+            #[cfg(all(feature = "cuda", feature = "graph"))]
             LLMModel::Qwen4(model) => {
-                #[cfg(all(feature = "cuda", feature = "graph"))]
                 model.allocate_verify_taps(target_layer_ids, max_verify_len)?;
                 Ok(())
             }

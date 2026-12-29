@@ -16,6 +16,7 @@ enum Latents<'a> {
     Contiguous(Tensor),
     Paged(&'a Cache, &'a Tensor),
     // Padded slot tables require the fused kernel's invalid-row mask.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     Padded(&'a Cache, &'a Tensor),
 }
 impl Latents<'_> {

@@ -600,6 +600,7 @@ impl GgufDenseMlp {
         } else {
             up
         };
+        #[cfg_attr(not(feature = "nccl"), allow(unused_mut))]
         let mut y = qmatmul_forward(&self.down, &(candle_nn::ops::silu(&gate)? * up)?)?;
         #[cfg(feature = "nccl")]
         if let Some(all_reduce) = &self.all_reduce {
