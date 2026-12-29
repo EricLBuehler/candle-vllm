@@ -3133,10 +3133,15 @@ impl LLMEngine {
                                 .iter()
                                 .map(|x| x.token.try_into().unwrap())
                                 .collect::<Vec<_>>();
-                            let data = pipeline
-                                .tokenizer()
-                                .decode(&data, group.sampling_params.skip_special_tokens)
-                                .unwrap();
+                            let data = if group.sampling_params.skip_special_tokens {
+                                crate::openai::conversation::default_conversation::decode_chat_output(
+                                    pipeline.tokenizer(),
+                                    &data,
+                                )
+                            } else {
+                                pipeline.tokenizer().decode(&data, false)
+                            }
+                            .unwrap();
                             (Some(data), None)
                         };
 

@@ -121,6 +121,16 @@ pub enum LLMModel {
 
 fn tool_model_type_for(model: &LLMModel) -> ToolModelType {
     match model {
+        LLMModel::LlamaGGUF(model)
+            if model
+                .get_config()
+                .architectures
+                .as_ref()
+                .and_then(|a| a.first())
+                .is_some_and(|a| a == "mistral3") =>
+        {
+            ToolModelType::Mistral
+        }
         LLMModel::Llama(_) | LLMModel::LlamaGGUF(_) => ToolModelType::LLaMa,
         LLMModel::LLaMa4(_) => ToolModelType::LLaMa4,
         LLMModel::Qwen(_)
@@ -881,6 +891,7 @@ impl DefaultLoader {
                 if !matches!(
                     arch.as_str(),
                     "llama"
+                        | "mistral3"
                         | "llama3"
                         | "phi3"
                         | "qwen2"
@@ -978,7 +989,7 @@ impl DefaultLoader {
             };
 
             let (model, config, sep_style) = match arch.as_str() {
-                "llama" => {
+                "llama" | "mistral3" => {
                     let model = GGUFLLaMa::from_gguf(
                         &vb,
                         &device,
@@ -995,7 +1006,11 @@ impl DefaultLoader {
                     (
                         LLMModel::LlamaGGUF(Arc::new(model)),
                         cfg,
-                        SeparatorStyle::Llama,
+                        if arch == "mistral3" {
+                            SeparatorStyle::Mistral
+                        } else {
+                            SeparatorStyle::Llama
+                        },
                     )
                 }
                 "llama3" => {
