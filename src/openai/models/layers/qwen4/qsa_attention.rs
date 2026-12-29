@@ -220,26 +220,17 @@ impl Qwen4QSAAttention {
             self.compress_ratio,
         )?;
 
-        let requested_topk = self.indexer_budget / self.compress_ratio;
-        let mut selected_by_sequence = Vec::with_capacity(token_count);
-        for row in 0..token_count {
-            selected_by_sequence.push(attention_rs::qwen4::qsa_select_decode_paged(
-                &q_normed.narrow(0, row, 1)?,
-                &side_cache,
-                block_tables,
-                &positions.narrow(0, row, 1)?,
-                row,
-                self.compress_ratio,
-                requested_topk,
-            )?);
-        }
-        // The selector returns the same fixed budget width for every row, so
-        // this also has a stable shape for captured decode graphs.
-        if selected_by_sequence.len() == 1 {
-            Ok(selected_by_sequence.pop().unwrap())
-        } else {
-            Tensor::cat(&selected_by_sequence.iter().collect::<Vec<_>>(), 0)
-        }
+        // Score all sequences in one launch and keep a fixed selection width
+        // for graph replay. Each row uses its own device position and page table.
+        attention_rs::qwen4::qsa_select_decode_paged(
+            &q_normed,
+            &side_cache,
+            block_tables,
+            positions,
+            0,
+            self.compress_ratio,
+            self.indexer_budget / self.compress_ratio,
+        )
     }
 
     fn select_sequence_groups(
@@ -476,6 +467,48 @@ impl Qwen4QSAAttention {
         let (key_cache, value_cache) = cache.ok_or_else(|| {
             candle_core::Error::Msg("Qwen4 QSA requires paged K/V cache tensors".into())
         })?;
+        #[cfg(feature = "metal")]
+        if xs.device().is_metal() {
+            let cu =
+                if input_metadata.is_prefill {
+                    Some(input_metadata.cu_seqlens_q.as_ref().ok_or_else(|| {
+                        candle_core::Error::Msg("QSA missing packed offsets".into())
+                    })?)
+                } else {
+                    None
+                };
+            let table = input_metadata
+                .block_tables
+                .as_ref()
+                .ok_or_else(|| candle_core::Error::Msg("QSA missing page table".into()))?;
+            let max_context = input_metadata.max_context_len;
+            let (q, groups) =
+                self.prepare_index_qk(xs, positions, cu, seq_slots, rotary_emb, key_cache)?;
+            let side = self.side_cache(key_cache, groups.dtype())?;
+            return match attention_rs::qwen4::qsa_paged_groups_metal(
+                &q,
+                &groups,
+                &side,
+                positions,
+                cu,
+                table,
+                self.compress_ratio,
+                self.indexer_budget,
+                max_context,
+            )? {
+                Some(selected) => self.attention.forward_qsa_sparse(
+                    xs,
+                    positions,
+                    cache,
+                    input_metadata,
+                    &selected,
+                    self.compress_ratio,
+                ),
+                None => self
+                    .attention
+                    .forward(xs, None, positions, cache, input_metadata),
+            };
+        }
         let selected_groups = self.prepare_selected_groups(
             xs,
             positions,

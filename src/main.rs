@@ -153,7 +153,7 @@ struct Args {
     #[arg(long)]
     prefill_chunk_size: Option<usize>,
 
-    /// KV cache dtype: auto (default), fp8, turbo8, turbo4, turbo3
+    /// KV cache dtype: auto (default), fp8, turbo8, turbo4, turbo3, q8_0 (Metal only)
     #[arg(long)]
     kvcache_dtype: Option<String>,
 
@@ -288,13 +288,14 @@ async fn main() -> Result<()> {
     let kvcache_dtype_enum = if let Some(ref s) = args.kvcache_dtype {
         candle_vllm::openai::models::KvCacheDtype::from_str_opt(s).unwrap_or_else(|| {
             panic!(
-                "Invalid --kvcache-dtype value: {}. Use auto/fp8/turbo8/turbo4/turbo3.",
+                "Invalid --kvcache-dtype value: {}. Use auto/fp8/turbo8/turbo4/turbo3/q8_0.",
                 s
             )
         })
     } else {
         candle_vllm::openai::models::KvCacheDtype::Auto
     };
+    kvcache_dtype_enum.validate_backend()?;
     let kv_cache_dtype = if kvcache_dtype_enum.is_fp8_keys() {
         DType::U8
     } else {

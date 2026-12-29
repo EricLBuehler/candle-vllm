@@ -286,6 +286,8 @@ TurboQuant 通过 Walsh-Hadamard 变换压缩 KV 缓存，实现更高吞吐量�
 | `turbo4` | 4-bit K + 4-bit V | ~3.7x | 质量与显存节省兼顾 |
 | `turbo3` | 3-bit K + 4-bit V | ~4.7x | 最大限度节省显存 |
 
+在 Metal 上，`--kvcache-dtype q8_0` 将每 32 个 K 或 V 元素存储为 34 字节（含缩放因子）。该模式要求使用 Flash Attention，且注意力头维度为 32 的倍数，最大为 256。
+
 ```bash
 # Turbo4（4-bit KV 缓存，约 3.7 倍压缩）
 candle-vllm --w /data/Qwen3.5-27B-FP8/ --kvcache-dtype turbo4
@@ -422,7 +424,7 @@ MAP_NUMA_NODE=0,0,0,0 numactl --cpunodebind=0 --membind=0 candle-vllm --d 0,1,2,
 | `--f` | GGUF 文件或子文件夹：`--m 仓库 --f 文件.gguf`（精确文件），`--m 仓库 --f 子文件夹`（下载路径下所有 GGUF），或本地 GGUF 路径 |
 | `--dtype` | 数据类型（`bf16`, `f16`） |
 | `--isq` | 原位量化：`q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0`, `q2k`, `q3k`, `q4k`, `q5k`, `q6k` |
-| `--kvcache-dtype` | KV 缓存量化：`auto`, `fp8`, `turbo8`, `turbo4`, `turbo3` |
+| `--kvcache-dtype` | KV 缓存量化：`auto`, `fp8`, `turbo8`, `turbo4`, `turbo3`, `q8_0` (Metal) |
 | `--kv-fraction` | 模型加载后按剩余显存比例自动计算 KV 缓存大小（默认 `0.6`） |
 | `--mem` | 固定 KV 缓存预算（MB） |
 | `--prefill-chunk-size` | 预填充分块大小（默认 8K，`0` 为禁用） |

@@ -27,7 +27,7 @@ impl ThreadedRunner {
 
     fn sync_waiting_tasks(engine: &Arc<RwLock<LLMEngine>>) {
         let mut e = engine.write();
-        let _ = e.move_waiting_tasks_to_scheduler();
+        e.move_waiting_tasks_to_scheduler();
     }
 
     fn run(
@@ -39,8 +39,6 @@ impl ThreadedRunner {
         }
 
         loop {
-            std::thread::sleep(Duration::from_millis(1));
-
             if self.rank == 0 {
                 Self::sync_waiting_tasks(&self.engine);
             }
@@ -55,6 +53,7 @@ impl ThreadedRunner {
 
             let mut scheduled = self.engine.read().current_scheduled_groups();
             if scheduled.is_empty() {
+                std::thread::sleep(Duration::from_millis(1));
                 continue;
             }
 

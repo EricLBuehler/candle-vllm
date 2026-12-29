@@ -673,6 +673,21 @@ mod tests {
         ]);
         let mut md = Metadata(fields);
         let cfg = md.config(2, DType::BF16)?;
+        use crate::openai::models::KvCacheDtype;
+        assert_eq!(cfg.kv_cache_num_layers(), 1);
+        let q8 = KvCacheDtype::from_str_opt("Q8_0").unwrap();
+        assert_eq!(q8.to_string(), "q8_0");
+        assert_eq!(q8.validate_backend().is_ok(), cfg!(feature = "metal"));
+        for (format, width) in [(KvCacheDtype::Auto, 256 * 2), (q8, 8 * 34)] {
+            let cache = crate::get_cache_config(32, 0, 32, &cfg, DType::BF16, 1, format);
+            let index_size = if cfg.higher_precision_required() {
+                4
+            } else {
+                2
+            };
+            let page = 32 * 2 * width * 2 + 128 * (8 * index_size + 4);
+            assert_eq!(cache.num_gpu_blocks, Some(32 * 1024 * 1024 / page));
+        }
         assert_eq!(
             resolve_qwen4_layer_types(&cfg),
             ["linear_attention", "qwen_sparse_attention"]

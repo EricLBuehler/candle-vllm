@@ -204,7 +204,8 @@ impl Scheduler {
                     .values()
                     .map(|seq| seq.deref().prefill_chunk_tokens(self.prefill_chunk_size))
                     .sum::<usize>();
-                if group_tokens > 0
+                if !scheduled.is_empty()
+                    && group_tokens > 0
                     && num_scheduled_tokens.saturating_add(group_tokens)
                         > self.config.max_num_batched_tokens.max(1)
                 {
@@ -225,12 +226,12 @@ impl Scheduler {
 
                 let has_block_table = self.block_engine.has_block_table(&seq_group);
                 if !has_block_table {
-                    // If we cannot allocate either now or in the future, either do not continue or remove the sequence.
-                    let can_allocate = self
-                        .block_engine
-                        .can_allocate_for_prefill(&seq_group, self.prefill_chunk_size);
-                    match can_allocate {
-                        AllocStatus::Later => break, //If we can only allocate later, do not bother iterating over the rest.
+                    match self.block_engine.allocate_for_prefill(
+                        &seq_group,
+                        &mut blocks_to_copy,
+                        self.prefill_chunk_size,
+                    ) {
+                        AllocStatus::Later => break,
                         AllocStatus::Impossible => {
                             warn!(
                                 "Input prompt with length of {} tokens is too long and exceeds capacity of block engine.",
@@ -240,14 +241,18 @@ impl Scheduler {
                             ignored_seq_groups.push_back(self.waiting.pop_front().unwrap());
                             continue;
                         }
-                        AllocStatus::Ok => {
-                            self._allocate(&seq_group, &mut blocks_to_copy);
-                        }
+                        AllocStatus::Ok => {}
                     }
                 } else if !self.ensure_prefill_chunk_slots(&seq_group) {
                     break;
                 }
 
+                // Prefix reuse and Mamba warmup may shorten this chunk.
+                let group_tokens = seq_group
+                    .get_seqs()
+                    .values()
+                    .map(|seq| seq.deref().prefill_chunk_tokens(self.prefill_chunk_size))
+                    .sum();
                 seq_group.set_status(SequenceStatus::Running);
 
                 let seq_group = self.waiting.pop_front().unwrap();
@@ -277,155 +282,113 @@ impl Scheduler {
         let mut swap_in_groups = Vec::new();
         let mut swap_out_groups = Vec::new();
 
-        // Reserve token slots for the running sequence groups, preempting the lowest (earliest) first.
-        // Preempt lowest priority sequences that are in the running queue, forming a
-        // new running queue that has the actually running sequences. Remember the preempted
-        // sequences, which will be put into the waiting or swapped out state depending on
-        // the preemption method (recompute or swap, respectively).
-
-        // Sorts by creation time, in descending order so that earliest are latest (first come first serve).
-        self.sort_running_by_priority_fcfs();
-
-        let decode_max_seqs = if let Some(mamba_cap) = self.config.mamba_cache_capacity {
-            if mamba_cap > 0 {
-                // A swapped hybrid sequence keeps its active GDN/Mamba slot
-                // resident while only its KV suffix is offloaded. Do not
-                // admit more decode groups than the remaining slots can hold.
-                let retained_mamba_slots = self
-                    .swapped_out
-                    .iter()
-                    .map(|group| group.get_seqs().len())
-                    .sum::<usize>();
-                std::cmp::min(
-                    mamba_cap.saturating_sub(retained_mamba_slots),
-                    self.config.max_num_parallel_reqs.max(1),
-                )
-            } else {
-                self.config.max_num_parallel_reqs.max(1)
+        // A blocked row still owns its KV and recurrent state. Schedule only
+        // rows that can advance, preserving their order in the logits batch.
+        let mut scheduled = VecDeque::new();
+        let mut ignored = VecDeque::new();
+        for i in 0..self.running.len() {
+            let group = Arc::clone(&self.running[i]);
+            let mut ready = self.block_engine.can_append_token_to_seq(&group);
+            while !ready && self.evict_prefix_cache_under_pressure() > 0 {
+                ready = self.block_engine.can_append_token_to_seq(&group);
             }
-        } else {
-            self.config.max_num_parallel_reqs.max(1)
-        };
+            if ready {
+                self._append_token_slot_to_seq_group(&group, &mut blocks_to_copy);
+                scheduled.push_back(group);
+            }
+        }
 
-        let mut running = VecDeque::new();
-        let mut preempted = VecDeque::new();
-        while !self.running.is_empty() {
-            if running.len() >= decode_max_seqs {
-                while let Some(excess) = self.running.pop_front() {
-                    self._preempt(
-                        excess.clone(),
-                        &mut blocks_to_swap_out,
-                        &mut swap_out_groups,
-                    );
-                    preempted.push_back(excess);
-                }
+        // Swapped sequences retain their active Mamba slots. Admission is
+        // suspended while they wait, so restoring a row needs no new slot.
+        let mut cooling = false;
+        while let Some(group) = self.swapped_out.front() {
+            let primary = group.get_seqs().values().next().unwrap();
+            if primary
+                .deref()
+                .swapped_time()
+                .is_some_and(|t| t.elapsed().unwrap_or_default() < SWAP_COOLING_PERIOD)
+            {
+                cooling = true;
                 break;
             }
-            let seq_group = self.running.pop_front().unwrap();
-            let mut finished_with_break = false;
-            while !self.block_engine.can_append_token_to_seq(&seq_group) {
-                let evicted = self.evict_prefix_cache_under_pressure();
-                if evicted > 0 {
-                    warn!("Evicted {} prefix cache block(s) under pressure.", evicted);
-                    continue;
-                }
-                // If we cannot, now we need to preempt some seqs
-                if !self.running.is_empty() {
-                    // There is something to preempt.
-                    let seq_to_preempt = self.running.pop_back().unwrap();
-                    self._preempt(
-                        seq_to_preempt.clone(),
-                        &mut blocks_to_swap_out,
-                        &mut swap_out_groups,
-                    );
-                    preempted.push_back(seq_to_preempt);
-                } else {
-                    // Nothing to preempt, preempt ourselves. Also, do not bother looking at anything else.
-                    self._preempt(
-                        seq_group.clone(),
-                        &mut blocks_to_swap_out,
-                        &mut swap_out_groups,
-                    );
-                    preempted.push_back(seq_group.clone());
-                    finished_with_break = true;
-                    break;
-                }
+            let required = self.block_engine.swap_in_required_block_count(group);
+            self.block_engine.evict_prefix_cache_until_free(required);
+            if !self.block_engine.can_swap_in_seq_group(group) {
+                break;
             }
-            if !finished_with_break {
-                // If we need to, append physical blocks for a new token. We do not need to if there is enough space.
-                // If we just got preempted, there is no reason to allocate
-                self._append_token_slot_to_seq_group(&seq_group, &mut blocks_to_copy);
-                running.push_back(seq_group);
+            let group = self.swapped_out.pop_front().unwrap();
+            blocks_to_swap_in.extend(self.block_engine.swap_in(&group));
+            swap_in_groups.push(group.group_id);
+            for seq in group.get_seqs().values() {
+                seq.deref_mut().set_swapped_time(None);
             }
-        }
-        self.running = running;
-
-        // Try to swap in the swapped out sequences and add these to the
-        // running state if possible.
-
-        // Sorts by creation time, in descending order so that earliest are latest (first come first serve).
-        self.sort_swapped_out_by_priority_fcfs();
-
-        if preempted.is_empty() {
-            while !self.swapped_out.is_empty() {
-                let seq_group = self.swapped_out.front().unwrap();
-                let primary = seq_group
-                    .get_seqs()
-                    .values()
-                    .min_by_key(|seq| seq.deref().get_id())
-                    .unwrap();
-                if let Some(swapped_time) = primary.deref().swapped_time() {
-                    if SystemTime::now()
-                        .duration_since(swapped_time)
-                        .unwrap_or_default()
-                        < SWAP_COOLING_PERIOD
-                    {
-                        break;
-                    }
-                }
-
-                // If the GPU cannot handle the group being swapped in, stop
-                if !self.block_engine.can_swap_in_seq_group(seq_group) {
-                    let required_blocks = self.block_engine.seq_group_block_count(seq_group);
-                    let evicted = self
-                        .block_engine
-                        .evict_prefix_cache_until_free(required_blocks);
-                    if evicted > 0 {
-                        warn!("Evicted {} prefix cache block(s) for swap-in.", evicted);
-                    }
-                    if !self.block_engine.can_swap_in_seq_group(seq_group) {
-                        break;
-                    }
-                }
-
-                let seq_group = self.swapped_out.pop_front().unwrap();
-                // Swap in the blocks
-                let to_swap_in = self.block_engine.swap_in(&seq_group);
-                blocks_to_swap_in.extend(to_swap_in);
-                swap_in_groups.push(*seq_group.get_id());
-                for seq in seq_group.get_seqs().values() {
-                    seq.deref_mut().set_swapped_time(None);
-                }
-                // Reserve a new slot
-                self._append_token_slot_to_seq_group(&seq_group, &mut blocks_to_copy);
-                self.running.push_back(seq_group);
-            }
+            group.set_status(SequenceStatus::Running);
+            self._append_token_slot_to_seq_group(&group, &mut blocks_to_copy);
+            scheduled.push_back(Arc::clone(&group));
+            self.running.push_back(group);
         }
 
+        let retry_prefill = self.is_last_prefill
+            && self.swapped_out.is_empty()
+            && self
+                .waiting
+                .front()
+                .is_some_and(|g| self.block_engine.has_block_table(g));
+        if scheduled.is_empty() && !cooling && !retry_prefill {
+            // No forward can release pages. Prefer moving the newest blocked
+            // suffix to CPU when this will allow another row to run.
+            let swap = if self.running.len() > 1
+                && self.block_engine.cpu_swap_enabled()
+                && self.block_engine.prefix_cache_enabled()
+            {
+                self.running
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, g)| self.block_engine.can_swap_out_seq_group(g))
+                    .max_by_key(|(_, g)| g.group_id)
+                    .map(|(i, _)| i)
+            } else {
+                None
+            };
+            if let Some(i) = swap {
+                let group = self.running.remove(i).unwrap();
+                self._preempt_by_swap(group, &mut blocks_to_swap_out, &mut swap_out_groups);
+            } else {
+                // Include unfinished chunks, but never reject an unallocated
+                // waiting request. Replaying a prompt would lose decode state.
+                let victim = self
+                    .running
+                    .iter()
+                    .chain(self.waiting.iter())
+                    .chain(self.swapped_out.iter())
+                    .filter(|g| self.block_engine.has_block_table(g))
+                    .max_by_key(|g| g.group_id)
+                    .cloned();
+                if let Some(group) = victim {
+                    warn!(
+                        "KV capacity exhausted, releasing request {}",
+                        group.request_id
+                    );
+                    self.request_runner_release_for_group(&group);
+                    self._abort_seq_group(&group);
+                    ignored.push_back(group);
+                }
+            }
+        }
         self.is_last_prefill = false;
         SchedulerOutput {
-            scheduled: self.running.clone().into(),
-            blocks_to_swap_in,
+            scheduled: Arc::new(scheduled),
+            ignored_seq_groups: Arc::new(ignored),
             blocks_to_copy,
+            blocks_to_swap_in,
             blocks_to_swap_out,
             swap_in_groups,
             swap_out_groups,
-            ignored_seq_groups: Arc::new(VecDeque::new()),
         }
     }
 
     pub fn has_unfinished_sequences(&self) -> bool {
-        !self.running.is_empty() || !self.waiting.is_empty()
+        !self.running.is_empty() || !self.waiting.is_empty() || !self.swapped_out.is_empty()
     }
 
     pub fn has_waiting_sequences(&self) -> bool {
@@ -442,30 +405,25 @@ impl Scheduler {
     {
         let mut to_free = Vec::new();
         let mut released_ids = Vec::new();
-        let clone = self.running.clone();
-        self.running = clone
-            .iter()
-            .filter(|group| {
-                if group.is_finished() {
-                    to_free.push((*group).clone());
-                    false
-                } else {
-                    true
-                }
-            })
-            .cloned()
-            .collect::<VecDeque<_>>();
+        self.running.retain(|group| {
+            if group.is_finished() {
+                to_free.push(Arc::clone(group));
+                false
+            } else {
+                true
+            }
+        });
         for group in to_free {
             for seq in group.get_seqs().values() {
                 let seq_id = seq.deref().get_id();
                 self.remember_finished_cached_tokens(seq_id, seq.deref().get_num_cached_tokens());
-                let full_blocks = seq.deref().get_len() / self.block_engine.get_block_size();
+                let full_blocks = seq.deref().computed_len() / self.block_engine.get_block_size();
                 let block_id = self
                     .block_engine
                     .prefix_block_id_for_sequence(seq, full_blocks);
                 let hash = self
                     .block_engine
-                    .prefix_hash_for_sequence(seq, seq.deref().get_len());
+                    .prefix_hash_for_sequence(seq, seq.deref().computed_len());
                 on_finished(seq_id, hash, block_id);
                 released_ids.push(seq_id);
             }
@@ -545,7 +503,8 @@ impl Scheduler {
         chunk_size: usize,
     ) -> (Vec<u32>, VecDeque<Arc<SequenceGroup>>) {
         let mut finished_indices = Vec::new();
-        let mut remove_ids = Vec::new();
+        let mut remove_ids = HashSet::new();
+        let mut partial = Vec::new();
         let mut chunked_info = Vec::new();
         let mut chunk_finished_info = Vec::new();
         assert!(chunk_size > 0, "Invalid prefill chunk size!");
@@ -560,8 +519,8 @@ impl Scheduler {
                 }
                 finished_indices.push(i as u32);
             } else {
-                remove_ids.push(seq.deref().get_id());
-                //unfinished due to chunked_prefill, push back to waiting list
+                remove_ids.insert(group.group_id);
+                // Keep the page table and active recurrent state between chunks.
                 let group = group.clone();
                 let seq = group.get_seqs().values().nth(0).unwrap();
                 seq.deref_mut()
@@ -575,8 +534,11 @@ impl Scheduler {
                     seq.deref().get_num_cached_tokens(),
                     prompt_len,
                 ));
-                self.waiting.push_back(group);
+                partial.push(group);
             }
+        }
+        for group in partial.into_iter().rev() {
+            self.waiting.push_front(group);
         }
         if !chunked_info.is_empty() {
             let total_chunked: usize = chunked_info.iter().map(|(_, cached, _)| *cached).sum();
@@ -604,9 +566,9 @@ impl Scheduler {
                 total
             );
         }
-        self.running.retain(|s| {
-            !remove_ids.contains(&s.get_seqs().values().nth(0).unwrap().deref().get_id())
-        });
+        if !remove_ids.is_empty() {
+            self.running.retain(|s| !remove_ids.contains(&s.group_id));
+        }
 
         let finished_groups: VecDeque<Arc<SequenceGroup>> = finished_indices
             .iter()
@@ -712,49 +674,12 @@ impl Scheduler {
         self._free(seq_group, false);
     }
 
-    /// Preempt by recomputation when prefix caching is unavailable for a single
-    /// sequence; otherwise preserve the sequence state and swap its KV blocks.
-    fn _preempt(
-        &mut self,
-        seq_group: Arc<SequenceGroup>,
-        blocks_to_swap_out: &mut HashMap<usize, usize>,
-        swap_out_groups: &mut Vec<usize>,
-    ) {
-        if !self.block_engine.cpu_swap_enabled()
-            || (seq_group.get_seqs().len() == 1 && !self.block_engine.prefix_cache_enabled())
-        {
-            self._preempt_by_recompute(seq_group);
-        } else {
-            self._preempt_by_swap(seq_group, blocks_to_swap_out, swap_out_groups);
-        }
-    }
-
-    fn _preempt_by_recompute(&mut self, seq_group: Arc<SequenceGroup>) {
-        self.request_runner_release_for_group(&seq_group);
-        seq_group.set_status(SequenceStatus::Waiting);
-        self._free(&seq_group, false);
-        self.waiting.push_front(seq_group);
-    }
-
     fn _preempt_by_swap(
         &mut self,
         seq_group: Arc<SequenceGroup>,
         blocks_to_swap_out: &mut HashMap<usize, usize>,
         swap_out_groups: &mut Vec<usize>,
     ) {
-        if !self.block_engine.can_swap_out_seq_group(&seq_group) {
-            if seq_group.get_seqs().len() == 1 {
-                // Prefix-cache offload is opportunistic. If the suffix cannot
-                // be copied (for example, CPU swap is exhausted), recompute
-                // this single sequence instead of aborting the request.
-                self._preempt_by_recompute(seq_group);
-                return;
-            }
-            // If we cannot swap it out, abort the sequence group.
-            self.request_runner_release_for_group(&seq_group);
-            self._abort_seq_group(&seq_group);
-            return;
-        }
         let new_to_swap = self.block_engine.swap_out(&seq_group);
         blocks_to_swap_out.extend(new_to_swap);
         swap_out_groups.push(*seq_group.get_id());
@@ -767,15 +692,6 @@ impl Scheduler {
         self.swapped_out.push_back(seq_group);
     }
 
-    fn _allocate(
-        &mut self,
-        seq_group: &SequenceGroup,
-        blocks_to_copy: &mut HashMap<usize, Vec<usize>>,
-    ) {
-        self.block_engine
-            .allocate_for_prefill(seq_group, blocks_to_copy, self.prefill_chunk_size)
-    }
-
     fn _free(&mut self, seq_group: &SequenceGroup, cache_prefix: bool) {
         for seq in seq_group.get_seqs().values() {
             if cache_prefix {
@@ -785,20 +701,6 @@ impl Scheduler {
             }
             self.block_engine.free_sequence(seq);
         }
-    }
-
-    fn sort_running_by_priority_fcfs(&mut self) {
-        self.running
-            .make_contiguous()
-            .sort_by_key(|seq_group| seq_group.arrival_time());
-        self.running.make_contiguous().reverse();
-    }
-
-    fn sort_swapped_out_by_priority_fcfs(&mut self) {
-        self.swapped_out
-            .make_contiguous()
-            .sort_by_key(|seq_group| seq_group.arrival_time());
-        self.swapped_out.make_contiguous().reverse();
     }
 
     fn evict_prefix_cache_under_pressure(&mut self) -> usize {

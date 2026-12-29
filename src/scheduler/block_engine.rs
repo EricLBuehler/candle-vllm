@@ -299,76 +299,75 @@ impl BlockEngine {
         prefill_chunk_size: usize,
     ) -> AllocStatus {
         let block_size = self.block_size;
-        let total_required_blocks = seq_group.get_total_logical_token_blocks();
-        let num_required_blocks = if let Some(prefix_cache) = self.prefix_cache.as_mut() {
-            let seq = seq_group.get_seqs().values().nth(0).unwrap();
-            let tokens = seq.deref().deref().get_token_ids();
-            let (seed, seed_block) = seq
-                .deref()
-                .deref()
-                .get_images()
-                .as_ref()
-                .map(|img| Self::image_seed_and_block(img, &tokens, self.block_size))
-                .unwrap_or((None, None));
-            let PrefixMatch {
-                matched_blocks,
-                last_hash,
-            } = prefix_cache.match_prefix_with_seed(&tokens, seed, seed_block);
-            let full_blocks = tokens.len() / block_size;
-            let raw_matched_blocks = if matched_blocks == full_blocks
-                && tokens.len() % block_size == 0
-                && matched_blocks > 0
-            {
-                matched_blocks - 1
-            } else {
-                matched_blocks
-            };
-            let matched_blocks = Self::resolve_valid_mamba_matched_blocks(
-                self.require_mamba_prefix_snapshots,
-                &self.valid_mamba_prefix_hashes,
-                prefix_cache,
-                raw_matched_blocks,
-                last_hash,
-            );
-            let cached_tokens = matched_blocks * block_size;
-            let warmup_target = Self::mamba_warmup_target(
-                self.require_mamba_prefix_snapshots,
-                raw_matched_blocks,
-                matched_blocks,
-                block_size,
-                tokens.len(),
-            );
-            let prefill_end = Self::prefill_chunk_end_with_warmup(
-                tokens.len(),
-                cached_tokens,
-                prefill_chunk_size,
-                warmup_target,
-            );
-            let required_blocks = prefill_end.div_ceil(block_size);
-            required_blocks.saturating_sub(matched_blocks)
-        } else {
-            seq_group
-                .get_seqs()
-                .values()
-                .map(|seq| {
-                    let prompt_len = seq.deref().deref().get_prompt_len();
-                    let prefill_end = Self::prefill_chunk_end(prompt_len, 0, prefill_chunk_size);
-                    prefill_end.div_ceil(block_size)
-                })
-                .sum()
-        };
-        let mut num_free_gpu_blocks = *self.gpu_allocator.get_num_free_blocks();
-        if num_free_gpu_blocks < num_required_blocks {
-            self.evict_prefix_cache_until_free(num_required_blocks);
-            num_free_gpu_blocks = *self.gpu_allocator.get_num_free_blocks();
+        if seq_group.get_total_logical_token_blocks() > self.num_gpu_blocks {
+            return AllocStatus::Impossible;
         }
-
-        if self.num_gpu_blocks < total_required_blocks {
-            AllocStatus::Impossible
-        } else if num_free_gpu_blocks >= num_required_blocks {
-            AllocStatus::Ok
-        } else {
-            AllocStatus::Later
+        loop {
+            let num_required_blocks = if let Some(prefix_cache) = self.prefix_cache.as_mut() {
+                let seq = seq_group.get_seqs().values().nth(0).unwrap();
+                let tokens = seq.deref().deref().get_token_ids();
+                let (seed, seed_block) = seq
+                    .deref()
+                    .deref()
+                    .get_images()
+                    .as_ref()
+                    .map(|img| Self::image_seed_and_block(img, &tokens, self.block_size))
+                    .unwrap_or((None, None));
+                let PrefixMatch {
+                    matched_blocks,
+                    last_hash,
+                } = prefix_cache.match_prefix_with_seed(&tokens, seed, seed_block);
+                let full_blocks = tokens.len() / block_size;
+                let raw_matched_blocks = if matched_blocks == full_blocks
+                    && tokens.len() % block_size == 0
+                    && matched_blocks > 0
+                {
+                    matched_blocks - 1
+                } else {
+                    matched_blocks
+                };
+                let matched_blocks = Self::resolve_valid_mamba_matched_blocks(
+                    self.require_mamba_prefix_snapshots,
+                    &self.valid_mamba_prefix_hashes,
+                    prefix_cache,
+                    raw_matched_blocks,
+                    last_hash,
+                );
+                let cached_tokens = matched_blocks * block_size;
+                let warmup_target = Self::mamba_warmup_target(
+                    self.require_mamba_prefix_snapshots,
+                    raw_matched_blocks,
+                    matched_blocks,
+                    block_size,
+                    tokens.len(),
+                );
+                let prefill_end = Self::prefill_chunk_end_with_warmup(
+                    tokens.len(),
+                    cached_tokens,
+                    prefill_chunk_size,
+                    warmup_target,
+                );
+                let required_blocks = prefill_end.div_ceil(block_size);
+                required_blocks.saturating_sub(matched_blocks)
+            } else {
+                seq_group
+                    .get_seqs()
+                    .values()
+                    .map(|seq| {
+                        let prompt_len = seq.deref().deref().get_prompt_len();
+                        let prefill_end =
+                            Self::prefill_chunk_end(prompt_len, 0, prefill_chunk_size);
+                        prefill_end.div_ceil(block_size)
+                    })
+                    .sum()
+            };
+            if self.get_num_free_blocks() >= num_required_blocks {
+                return AllocStatus::Ok;
+            }
+            // Eviction can remove a prefix included in the estimate above.
+            if self.evict_prefix_cache_until_free(num_required_blocks) == 0 {
+                return AllocStatus::Later;
+            }
         }
     }
 
@@ -383,7 +382,7 @@ impl BlockEngine {
         &mut self,
         seq_group: &SequenceGroup,
         _blocks_to_copy: &mut HashMap<usize, Vec<usize>>,
-    ) {
+    ) -> AllocStatus {
         self.allocate_for_prefill(seq_group, _blocks_to_copy, 0)
     }
 
@@ -392,7 +391,11 @@ impl BlockEngine {
         seq_group: &SequenceGroup,
         _blocks_to_copy: &mut HashMap<usize, Vec<usize>>,
         prefill_chunk_size: usize,
-    ) {
+    ) -> AllocStatus {
+        let status = self.can_allocate_for_prefill(seq_group, prefill_chunk_size);
+        if !matches!(status, AllocStatus::Ok) {
+            return status;
+        }
         if self.prefix_cache.is_some() {
             self.allocate_with_prefix(seq_group, prefill_chunk_size);
         } else {
@@ -412,6 +415,7 @@ impl BlockEngine {
                 self.block_tables.insert(*seq_id, table);
             }
         }
+        AllocStatus::Ok
     }
 
     fn prefill_chunk_end(prompt_len: usize, cached_tokens: usize, chunk_size: usize) -> usize {
@@ -574,21 +578,11 @@ impl BlockEngine {
     }
 
     pub fn free_sequence(&mut self, sequence: &Sequence) {
-        let block_table = self
-            .block_tables
-            .get(&sequence.deref_mut().get_id())
-            .unwrap();
-
-        // Free from block table
-        for block in block_table {
-            if block.deref_mut().is_gpu {
-                self.gpu_allocator.free_block(block.clone())
-            } else {
-                self.cpu_allocator.free_block(block.clone())
+        if let Some(table) = self.block_tables.remove(&sequence.deref().get_id()) {
+            for block in table {
+                self.release_block(block);
             }
         }
-
-        self.block_tables.remove(&sequence.deref_mut().get_id());
     }
 
     pub fn cache_sequence(&mut self, sequence: &Sequence) {
@@ -599,7 +593,8 @@ impl BlockEngine {
             return;
         }
 
-        let tokens = sequence.deref().get_token_ids();
+        let mut tokens = sequence.deref().get_token_ids();
+        tokens.truncate(sequence.deref().computed_len());
         let full_blocks = tokens.len() / self.block_size;
         if full_blocks == 0 {
             return;
@@ -721,28 +716,10 @@ impl BlockEngine {
         sequence: &Sequence,
         processed_tokens: usize,
     ) -> Option<u64> {
-        let prefix_cache = self.prefix_cache.as_ref()?;
-        if !prefix_cache.enabled() {
-            return None;
-        }
-        let num_cached = sequence.deref().get_num_cached_tokens();
-        if let Some(hash) = sequence.deref().get_mamba_prefix_hash() {
-            if num_cached > 0 && processed_tokens <= num_cached {
-                return Some(hash);
-            }
-        }
-        let tokens = sequence.deref().get_token_ids();
-        let full_blocks = processed_tokens.min(tokens.len()) / self.block_size;
-        if full_blocks == 0 {
-            return None;
-        }
-        let (seed, seed_block) = sequence
-            .deref()
-            .get_images()
-            .as_ref()
-            .map(|img| Self::image_seed_and_block(img, &tokens, self.block_size))
-            .unwrap_or((None, None));
-        prefix_cache.hash_for_blocks_with_seed(&tokens, full_blocks, seed, seed_block)
+        // KV pages are reusable only through the last full block. GDN and
+        // PLE snapshots reflect every processed token, so rounding their
+        // length down would restore a state ahead of the cached prefix.
+        self.exact_prefix_hash_for_sequence(sequence, processed_tokens)
     }
 
     pub fn exact_prefix_hash_for_sequence(
@@ -754,11 +731,14 @@ impl BlockEngine {
         if !prefix_cache.enabled() {
             return None;
         }
-        let tokens = sequence.deref().get_token_ids();
-        let full_blocks = processed_tokens.min(tokens.len()) / self.block_size;
-        if full_blocks == 0 {
+        if processed_tokens == 0
+            || processed_tokens % self.block_size != 0
+            || processed_tokens > sequence.deref().get_len()
+        {
             return None;
         }
+        let tokens = sequence.deref().get_token_ids();
+        let full_blocks = processed_tokens / self.block_size;
         let (seed, seed_block) = sequence
             .deref()
             .get_images()
@@ -1114,6 +1094,11 @@ impl BlockEngine {
             .map(|block| block.deref_mut().block_id)
             .collect::<HashSet<_>>()
             .len()
+            + seq_group
+                .get_seqs()
+                .values()
+                .map(|seq| self.blocks_missing_for_sequence(seq))
+                .sum::<usize>()
     }
 
     /// Update the block table so that the sequence does no longer reserve any GPU
@@ -1215,21 +1200,23 @@ impl BlockEngine {
         &mut self,
         sequence: &Sequence,
         extra_tokens: usize,
-    ) {
-        if extra_tokens == 0 {
-            return;
-        }
+    ) -> bool {
         let seq = sequence.deref();
-        let seq_id = seq.get_id();
-        let needed_len = seq.get_len() + extra_tokens;
-        let needed_blocks = needed_len.div_ceil(self.block_size);
-        drop(seq);
-        let Some(table) = self.block_tables.get_mut(&seq_id) else {
-            return;
+        let needed = seq
+            .get_len()
+            .saturating_add(extra_tokens)
+            .div_ceil(self.block_size);
+        let Some(table) = self.block_tables.get_mut(&seq.get_id()) else {
+            return false;
         };
-        while table.len() < needed_blocks {
+        // Fall back to ordinary decode if the whole speculative window won't fit.
+        if needed.saturating_sub(table.len()) > self.gpu_allocator.free_blocks.len() {
+            return false;
+        }
+        while table.len() < needed {
             table.push_back(self.gpu_allocator.allocate());
         }
+        true
     }
 
     pub fn can_swap_in_seq_group(&self, seq_group: &SequenceGroup) -> bool {
@@ -1555,6 +1542,200 @@ mod tests {
         (group, seq)
     }
 
+    fn scheduler(blocks: usize, chunk: usize) -> crate::scheduler::Scheduler {
+        use crate::scheduler::{cache_engine::CacheConfig, Scheduler, SchedulerConfig};
+        Scheduler::new(
+            SchedulerConfig {
+                max_num_seqs: 4,
+                max_num_parallel_reqs: 4,
+                max_num_batched_tokens: 4 * chunk,
+                prefix_cache: PrefixCacheConfig {
+                    enabled: false,
+                    max_cached_blocks: 0,
+                },
+                mamba_cache_capacity: None,
+            },
+            &CacheConfig {
+                block_size: 4,
+                num_gpu_blocks: Some(blocks),
+                num_cpu_blocks: Some(0),
+                fully_init: true,
+                dtype: candle_core::DType::BF16,
+                kvcache_dtype: crate::openai::models::KvCacheDtype::Auto,
+                kvcache_mem_gpu: 0,
+                mamba_cache_budget_bytes: 0,
+            },
+            false,
+            chunk,
+        )
+    }
+
+    fn output(token: u32) -> Logprobs {
+        Logprobs {
+            token,
+            logprob: 0.,
+            bytes: String::new(),
+            top_logprobs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn failed_prompt_allocation_preserves_free_pages() {
+        let mut s = scheduler(2, 4);
+        let (too_long, _) = make_group(1, 1, 4, vec![1; 9]);
+        let mut copies = HashMap::new();
+        assert!(matches!(
+            s.block_engine.allocate(&too_long, &mut copies),
+            super::AllocStatus::Impossible
+        ));
+        assert_eq!(s.block_engine.get_num_free_blocks(), 2);
+        assert!(!s.block_engine.has_block_table(&too_long));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn swapped_row_reserves_its_next_decode_page_before_restore() {
+        let mut s = scheduler(2, 4);
+        s.block_engine = BlockEngine::new(
+            4,
+            2,
+            2,
+            0,
+            PrefixCacheConfig {
+                enabled: true,
+                max_cached_blocks: 2,
+            },
+            false,
+        );
+        let (a, first) = make_group(1, 1, 4, vec![1; 4]);
+        let (b, second) = make_group(2, 2, 4, vec![2; 4]);
+        s.add_sequence(a);
+        s.add_sequence(b);
+        assert_eq!(s.schedule().scheduled.len(), 2);
+        first.deref_mut().add_token(output(3));
+        second.deref_mut().add_token(output(4));
+        let batch = s.schedule();
+        assert_eq!(batch.swap_out_groups, [2]);
+        s.block_engine.finalize_swap_out(2);
+        second.deref_mut().set_swapped_time(None);
+        assert_eq!(
+            s.block_engine
+                .swap_in_required_block_count(&s.swapped_out[0]),
+            2
+        );
+        assert_eq!(s.schedule().scheduled[0].group_id, 1);
+        s.abort_sequences(&[1]);
+        let restored = s.schedule();
+        assert_eq!(restored.swap_in_groups, [2]);
+        assert_eq!(restored.scheduled[0].group_id, 2);
+        s.block_engine.finalize_swap_in(2);
+        s.abort_sequences(&[2]);
+        assert_eq!(s.block_engine.get_num_free_blocks(), 2);
+    }
+
+    #[test]
+    fn blocked_decode_releases_only_newest_request() {
+        let mut s = scheduler(2, 4);
+        let (a, first) = make_group(1, 1, 4, vec![1; 4]);
+        let (b, second) = make_group(2, 2, 4, vec![2; 4]);
+        s.add_sequence(a);
+        s.add_sequence(b);
+        assert_eq!(s.schedule().scheduled.len(), 2);
+        assert!(!s
+            .block_engine
+            .reserve_additional_token_slots_for_seq(&first, 1));
+        first.deref_mut().add_token(output(3));
+        second.deref_mut().add_token(output(4));
+        let batch = s.schedule();
+        assert!(batch.scheduled.is_empty());
+        assert_eq!(batch.ignored_seq_groups[0].group_id, 2);
+        assert_eq!(s.take_pending_runner_releases(), [2]);
+        assert_eq!(s.schedule().scheduled[0].group_id, 1);
+        s.abort_sequences(&[1]);
+        assert_eq!(s.block_engine.get_num_free_blocks(), 2);
+    }
+
+    #[test]
+    fn partial_chunks_retain_order_and_compact_completed_rows() {
+        let mut s = scheduler(12, 3);
+        for (id, len) in [(1, 6), (2, 2), (3, 5)] {
+            s.add_sequence(make_group(id, id, 4, vec![1; len]).0);
+        }
+        let prefill = s.schedule();
+        let (indices, done) = s.filter_prefill_finished(&prefill.scheduled, 3);
+        assert_eq!(indices, [1]);
+        assert_eq!(done[0].group_id, 2);
+        s.add_sequence(make_group(4, 4, 4, vec![1; 1]).0);
+        assert_eq!(s.schedule().scheduled[0].group_id, 2);
+        let next = s.schedule();
+        assert_eq!(
+            next.scheduled
+                .iter()
+                .map(|g| g.group_id)
+                .collect::<Vec<_>>(),
+            [1, 3, 4]
+        );
+        assert_eq!(s.filter_prefill_finished(&next.scheduled, 3).0, [0, 1, 2]);
+    }
+
+    #[test]
+    fn recurrent_snapshots_must_match_the_exact_cached_page_boundary() {
+        let mut s = scheduler(4, 8);
+        s.block_engine = BlockEngine::new(
+            4,
+            4,
+            0,
+            0,
+            PrefixCacheConfig {
+                enabled: true,
+                max_cached_blocks: 4,
+            },
+            true,
+        );
+        let (group, seq) = make_group(1, 1, 4, vec![1; 10]);
+        s.add_sequence(group);
+        let first = s.schedule();
+        let captures = s.collect_prefill_mamba_captures(&first.scheduled, 8);
+        assert_eq!(captures.len(), 1);
+        s.record_mamba_prefix_captures(captures);
+        s.filter_prefill_finished(&first.scheduled, 8);
+        let last = s.schedule();
+        assert!(s
+            .collect_prefill_mamba_captures(&last.scheduled, 8)
+            .is_empty());
+        seq.deref_mut().add_token(output(2));
+        seq.deref_mut().set_finish_reason("length".into());
+        let finished = s.free_finished_sequence_groups_and_collect_mamba();
+        assert!(finished.captures.is_empty());
+        let (repeat, next) = make_group(2, 2, 4, vec![1; 10]);
+        s.add_sequence(repeat);
+        assert_eq!(s.schedule().scheduled.len(), 1);
+        assert_eq!(next.deref().get_num_cached_tokens(), 8);
+    }
+
+    #[test]
+    fn uncomputed_last_token_is_excluded_from_prefix_pages() {
+        let mut engine = BlockEngine::new(
+            4,
+            2,
+            0,
+            0,
+            PrefixCacheConfig {
+                enabled: true,
+                max_cached_blocks: 2,
+            },
+            false,
+        );
+        let (group, seq) = make_group(1, 1, 4, vec![1; 7]);
+        engine.allocate(&group, &mut HashMap::new());
+        seq.deref_mut().add_token(output(2));
+        engine.cache_sequence(&seq);
+        assert_eq!(engine.prefix_cache_blocks(), 1);
+        engine.free_sequence(&seq);
+        assert_eq!(engine.evict_prefix_cache_blocks(1), 1);
+        assert_eq!(engine.get_num_free_blocks(), 2);
+    }
+
     #[test]
     fn allocate_with_prefix_cache_reuses_blocks() {
         let block_size = 4;
@@ -1589,7 +1770,9 @@ mod tests {
         engine.cache_sequence(&seq1);
         engine.free_sequence(&seq1);
         let free_after_free = engine.get_num_free_blocks();
-        assert_eq!(free_after_free, free_after_alloc + 1);
+        // Both full pages remain cached. No empty third page was reserved.
+        assert_eq!(free_after_alloc, free_before - 2);
+        assert_eq!(free_after_free, free_after_alloc);
 
         let (group2, seq2) = make_group(
             2,
@@ -1654,7 +1837,7 @@ mod tests {
     }
 
     #[test]
-    fn append_token_slot_repairs_table_after_skipped_boundary_allocation() {
+    fn append_token_slot_allocates_only_after_crossing_page_boundary() {
         let block_size = 4;
         let mut engine = BlockEngine::new(
             block_size,
@@ -1673,14 +1856,7 @@ mod tests {
         engine.allocate(&group, &mut blocks_to_copy);
 
         let seq_id = seq.deref().get_id();
-        let removed = engine
-            .block_tables
-            .get_mut(&seq_id)
-            .unwrap()
-            .pop_back()
-            .unwrap();
-        engine.gpu_allocator.free_block(removed);
-
+        assert_eq!(engine.block_tables[&seq_id].len(), 1);
         seq.deref_mut().add_token(Logprobs {
             token: 5,
             logprob: 0.0,

@@ -38,6 +38,11 @@ impl NormX {
     /// the dtype-rounded residual sum used by the next residual connection.
     pub fn forward_add(&self, x: &Tensor, residual: &Tensor) -> Result<(Tensor, Tensor)> {
         if let Self::Rms(_, _, Some(weight), eps) = self {
+            #[cfg(feature = "metal")]
+            if let Some((out, Some(sum))) = Self::mixed_metal_norm(x, Some(residual), weight, *eps)?
+            {
+                return Ok((out, sum));
+            }
             if x.device().is_cuda() && residual.dims() == x.dims() {
                 let dims = x.dims().to_vec();
                 let dim = *dims.last().unwrap_or(&0);
@@ -68,7 +73,46 @@ impl NormX {
         Ok((normalized, sum))
     }
 
+    #[cfg(feature = "metal")]
+    fn mixed_metal_norm(
+        x: &Tensor,
+        residual: Option<&Tensor>,
+        weight: &Tensor,
+        eps: f32,
+    ) -> Result<Option<(Tensor, Option<Tensor>)>> {
+        if !x.device().is_metal()
+            || !matches!(
+                x.dtype(),
+                candle_core::DType::F16 | candle_core::DType::BF16
+            )
+            || !x.is_contiguous()
+            || !weight.is_contiguous()
+            || x.elem_count() == 0
+            || x.elem_count() > i32::MAX as usize
+            || residual.is_some_and(|r| r.dtype() != x.dtype() || r.dims() != x.dims())
+        {
+            return Ok(None);
+        }
+        let dim = x.dim(candle_core::D::Minus1)?;
+        let shape = (x.elem_count() / dim, dim);
+        let residual = residual.map(|r| r.reshape(shape)).transpose()?;
+        let (out, sum) = attention_rs::norm::rms_norm_mixed_metal(
+            &x.reshape(shape)?,
+            residual.as_ref(),
+            weight,
+            eps,
+        )?;
+        Ok(Some((
+            out.reshape(x.shape())?,
+            sum.map(|s| s.reshape(x.shape())).transpose()?,
+        )))
+    }
+
     fn try_fused_rms(xs: &Tensor, weight: &Tensor, eps: f32) -> Result<Option<Tensor>> {
+        #[cfg(feature = "metal")]
+        if xs.device().is_metal() {
+            return Ok(Self::mixed_metal_norm(xs, None, weight, eps)?.map(|(out, _)| out));
+        }
         if !xs.device().is_cuda() {
             return Ok(None);
         }

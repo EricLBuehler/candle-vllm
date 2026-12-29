@@ -154,7 +154,11 @@ pub fn get_cache_config(
         };
 
     let kv_layers = config.kv_cache_num_layers().max(1);
-    let dsize = kv_dtype.size_in_bytes();
+    let dsize = if kvcache_dtype == KvCacheDtype::Q8_0 {
+        1
+    } else {
+        kv_dtype.size_in_bytes()
+    };
     let size_in_mb = 1024 * 1024;
     let kv_heads_per_shard = |global_heads: usize| {
         let shards = num_shards.max(1);
@@ -175,14 +179,18 @@ pub fn get_cache_config(
         let mut total = 0usize;
         for &(kv_heads, head_dim) in per_layer_cfg {
             let kv_heads_sharded = kv_heads_per_shard(kv_heads);
-            total += block_size * kv_heads_sharded * head_dim * dsize * 2;
+            total += block_size
+                * kv_heads_sharded
+                * kvcache_dtype.storage_head_dim(head_dim)
+                * dsize
+                * 2;
         }
         total
     } else {
         dsize
             * block_size
             * kv_heads_per_shard(config.num_key_value_heads.unwrap())
-            * config.k_head_dim()
+            * kvcache_dtype.storage_head_dim(config.k_head_dim())
             * kv_layers
             * 2
     };
@@ -241,7 +249,22 @@ pub fn get_cache_config(
         _ => 0,
     };
 
-    let per_block = (base_per_block + tq_per_block).max(1);
+    // Sparse layers also keep compressed index keys in rotary precision
+    // and one pending F32 accumulator per physical page.
+    let qsa_per_block = if config.is_qwen4() {
+        crate::openai::models::qwen4::resolve_qwen4_config(config).map_or(0, |qsa| {
+            let index_size = if config.higher_precision_required() {
+                4
+            } else {
+                kv_dtype.size_in_bytes().max(2)
+            };
+            let groups = block_size / qsa.indexer_compress_ratio.max(1);
+            kv_layers * qsa.indexer_head_dim * (groups * index_size + 4)
+        })
+    } else {
+        0
+    };
+    let per_block = (base_per_block + tq_per_block + qsa_per_block).max(1);
     let num_gpu_blocks = kvcache_mem_gpu * size_in_mb / per_block;
     // Match xInfer's default CPU swap policy: reserve half as many CPU KV
     // blocks as GPU KV blocks. A non-zero `kvcache_mem_cpu` remains an

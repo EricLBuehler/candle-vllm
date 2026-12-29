@@ -204,6 +204,7 @@ impl EngineBuilder {
 
         let dtype = self.dtype.unwrap_or_else(|| crate::get_dtype(None));
         let kvcache_dtype_enum = self.kvcache_dtype.unwrap_or(KvCacheDtype::Auto);
+        kvcache_dtype_enum.validate_backend()?;
         let kv_cache_dtype = if kvcache_dtype_enum.is_fp8_keys() {
             DType::U8
         } else {
@@ -746,30 +747,21 @@ impl Engine {
             self.notify.notify_one();
         }
 
-        // The loop below handles the wait.
-        loop {
-            let e = self.engine.read();
-            if e.completion_records.contains_key(&request_id) {
-                break;
-            }
-            drop(e);
-            req_notify.notified().await;
-        }
-
-        let e = self.engine.read();
+        req_notify.notified().await;
+        let mut e = self.engine.write();
         let response_model = if e.model_name().is_empty() {
             request.model.clone().unwrap_or("default".to_string())
         } else {
             e.model_name().to_string()
         };
-        if let Some(record) = e.completion_records.get(&request_id) {
+        if let Some(record) = e.completion_records.remove(&request_id) {
             Ok(ChatCompletionResponse {
                 id: request_id,
-                choices: record.0.clone(),
+                choices: record.0,
                 created: record.1.created,
                 model: response_model,
                 object: "chat.completion",
-                usage: record.1.clone(),
+                usage: record.1,
             })
         } else {
             Err(candle_core::Error::msg("Failed to get response"))
@@ -888,6 +880,6 @@ impl Engine {
         let e = self.engine.read();
         e.exit_flag
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.notify.notify_waiters();
+        self.notify.notify_one();
     }
 }

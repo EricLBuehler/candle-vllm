@@ -1216,7 +1216,7 @@ mod tests {
     fn lenient_tool_allows_missing_required_arguments() {
         let schema = serde_json::json!({
             "type": "object",
-            "x-xinfer-lenient": true,
+            "x-candle-vllm-lenient": true,
             "properties": {
                 "path": {"type":"string"},
                 "query": {"type":"string"}

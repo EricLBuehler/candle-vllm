@@ -126,6 +126,24 @@ impl CacheEngine {
         device: &Device,
         num_shards: usize,
     ) -> Result<Vec<KVCache>> {
+        let storage = cache_config.kvcache_dtype;
+        let per_layer_config = model_config.gemma4_per_layer_cache_config();
+        let dtype = if storage == KvCacheDtype::Q8_0 {
+            let valid = |d: usize| (32..=256).contains(&d) && d % 32 == 0;
+            let supported = match &per_layer_config {
+                Some(layers) => layers.iter().all(|&(_, d)| valid(d)),
+                None => {
+                    !model_config.needs_paged_kvcache_layout()
+                        && valid(model_config.get_head_size())
+                }
+            };
+            if !device.is_metal() || model_config.is_mla() || !supported {
+                candle_core::bail!("Q8_0 KV requires Metal flash attention with head dimensions divisible by 32 up to 256");
+            }
+            DType::U8
+        } else {
+            dtype
+        };
         let tq_full = matches!(
             cache_config.kvcache_dtype,
             KvCacheDtype::Turbo4 | KvCacheDtype::Turbo3
@@ -184,7 +202,6 @@ impl CacheEngine {
             return Ok(cache);
         }
 
-        let per_layer_config = model_config.gemma4_per_layer_cache_config();
         let use_flash_layout = cfg!(any(
             feature = "flash",
             feature = "flashattn",
@@ -205,6 +222,7 @@ impl CacheEngine {
             }
             let mut cache = Vec::new();
             for (layer_kv_heads, layer_head_dim) in configs.iter().copied() {
+                let layer_head_dim = storage.storage_head_dim(layer_head_dim);
                 let kv_heads = (layer_kv_heads / num_shards.max(1)).max(1);
                 if use_flash_layout {
                     let key_blocks = Tensor::zeros(
@@ -236,11 +254,12 @@ impl CacheEngine {
         }
 
         if use_flash_layout && !model_config.needs_paged_kvcache_layout() {
-            let kv_shape = Self::calculate_flash_key_value_block_shape(
+            let mut kv_shape = Self::calculate_flash_key_value_block_shape(
                 model_config,
                 cache_config.block_size,
                 num_shards,
             );
+            kv_shape.2 = storage.storage_head_dim(kv_shape.2);
 
             let mut cache = Vec::new();
             for _ in 0..model_config.kv_cache_num_layers() {

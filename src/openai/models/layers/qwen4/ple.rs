@@ -1211,7 +1211,7 @@ impl Qwen4Ple {
             .state
             .lock()
             .map_err(|e| candle_core::Error::wrap(format!("PLE state lock poisoned: {e}")))?;
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "metal"))]
         {
             return attention_rs::qwen4::ple_conv_update_slots(
                 conv_input,
@@ -1221,10 +1221,10 @@ impl Qwen4Ple {
                 self.dilation,
             );
         }
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(any(feature = "cuda", feature = "metal")))]
         {
             let _ = (conv_input, slots, &mut st);
-            candle_core::bail!("Qwen4 PLE decode convolution requires CUDA")
+            candle_core::bail!("Qwen4 PLE decode convolution requires CUDA or Metal")
         }
     }
 

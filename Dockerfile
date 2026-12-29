@@ -66,7 +66,7 @@ ENV CUDA_COMPUTE_CAP="${CUDA_COMPUTE_CAP}" \
 
 # Build (no nightly flags)
 RUN set -eux; \
-  cargo build --release --features "${WITH_FEATURES}"; \
+  cargo build --locked --release --features "${WITH_FEATURES}"; \
   install -Dm755 target/release/candle-vllm /usr/local/bin/candle-vllm; \
   cargo clean
 

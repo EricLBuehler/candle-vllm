@@ -121,7 +121,7 @@ impl Scheduler {
                     continue;
                 }
                 let seq_id = seq.deref().get_id();
-                let seq_len = seq.deref().get_len();
+                let seq_len = seq.deref().computed_len();
                 if seq_len < block_size || seq_len % block_size != 0 {
                     continue;
                 }
