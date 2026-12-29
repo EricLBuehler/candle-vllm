@@ -138,7 +138,18 @@ impl Qwen {
         };
 
         let embed_tokens = embedding(cfg.vocab_size, cfg.hidden_size, vb_m.pp("embed_tokens"))?;
-        let rotary_emb = Arc::new(ScalingRotaryEmbedding::new(DType::F32, cfg, device, true)?);
+        // The fused RoPE kernel expects the same dtype as the normalized Q and K.
+        let rotary_dtype = if cfg.higher_precision_required() {
+            DType::F32
+        } else {
+            dtype
+        };
+        let rotary_emb = Arc::new(ScalingRotaryEmbedding::new(
+            rotary_dtype,
+            cfg,
+            device,
+            true,
+        )?);
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         let vb_l = vb_m.pp("layers");
         let reporter = progress_reporter.clone();

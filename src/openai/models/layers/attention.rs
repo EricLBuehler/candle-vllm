@@ -676,6 +676,7 @@ impl Attention {
             attention_scale,
             sliding_window,
         } = parts;
+        let promote_qk_to_f32 = rotary_emb.0.cos.dtype() == DType::F32 || qk_l2_norm;
         Ok(Self {
             output_gate: None,
             qkv_proj,
@@ -701,7 +702,7 @@ impl Attention {
             attn_output_gate,
             full_dim_qk_norm,
             qk_l2_norm,
-            promote_qk_to_f32: cfg.higher_precision_required() || qk_l2_norm,
+            promote_qk_to_f32,
             q_norm_dtype,
             v_norm_eps,
         })

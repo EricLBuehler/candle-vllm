@@ -189,7 +189,9 @@ def run(model, dtype, drafter=None):
     http = build_opener(ProxyHandler({}))
     cmd = ["target/release/candle-vllm", "--h", address, "--m", str(model),
            "--dtype", dtype, "--holding-time", "0", "--max-num-seqs", "1",
-           "--kv-fraction", "0.02", "--disable-prefix-cache"]
+           # Leave room for the fixed workspace reserve on unified memory.
+           "--kv-fraction", "0.12" if sys.platform == "darwin" else "0.02",
+           "--disable-prefix-cache"]
     if drafter:
         cmd.extend(["--draft-model", str(drafter)])
     env = dict(os.environ, HF_HUB_OFFLINE="1", CANDLE_VLLM_DFLASH_PROFILE="trace",

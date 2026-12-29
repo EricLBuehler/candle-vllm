@@ -1771,10 +1771,24 @@ impl VocabParallelLinear {
         dtype: DType,
     ) -> Result<Self> {
         use crate::openai::models::linear::QLinear;
+        // A GGUF output head may be dense even when the decoder is quantized.
+        // Metal's quantized matmul expects packed blocks. Expand dense heads once.
+        let projection = |ws: Arc<QTensor>| -> Result<QLinear> {
+            if vb.device().is_metal()
+                && matches!(
+                    ws.dtype(),
+                    GgmlDType::F16 | GgmlDType::BF16 | GgmlDType::F32
+                )
+            {
+                Ok(QLinear::from_parts(ws.dequantize(vb.device())?, None))
+            } else {
+                Ok(QLinear::from_arc_qtensor(ws, dtype))
+            }
+        };
         let world_size = comm.world_size();
         if world_size <= 1 {
             let ws = vb.get_no_shape(tensor_name)?;
-            let qlinear = QLinear::from_arc_qtensor(ws, dtype);
+            let qlinear = projection(ws)?;
             return Ok(Self {
                 linear: LinearX::QLinear(qlinear),
                 #[cfg(feature = "nccl")]
@@ -1805,7 +1819,7 @@ impl VocabParallelLinear {
         } else {
             ws
         };
-        let qlinear = QLinear::from_arc_qtensor(ws, dtype);
+        let qlinear = projection(ws)?;
         let linear = LinearX::QLinear(qlinear);
 
         #[cfg(feature = "nccl")]

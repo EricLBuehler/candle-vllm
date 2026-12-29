@@ -642,6 +642,15 @@ pub fn detect_kvcache_mem_gpu_mb_for_devices_with_workspace(
     workspace: Option<&GpuMemoryBudget>,
 ) -> Result<usize> {
     let mut min_budget_mb: Option<usize> = None;
+    // GGUF conversion and vision loading can leave gigabytes of reusable
+    // scratch buffers. Release them before measuring space for persistent KV.
+    #[cfg(feature = "metal")]
+    for device in devices {
+        if let Device::Metal(metal) = device {
+            device.synchronize()?;
+            metal.drop_unused_buffers()?;
+        }
+    }
     let reports = query_device_memory_for_devices(devices)?;
     let workspace_bytes = workspace.map_or(0, |w| w.total_bytes);
 

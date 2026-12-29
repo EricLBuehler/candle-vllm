@@ -1659,7 +1659,18 @@ impl DefaultLoader {
                     // enable the per-layer speculative state buffers.
                     let speculative_mamba_enabled = mtp_head.is_some() || draft_config.is_some();
 
-                    let (model, sep) = match arch.as_str() {
+                    // Text-only exports can retain the multimodal architecture and
+                    // language_model prefix without shipping a vision tower.
+                    let has_vision = || {
+                        vb.contains_tensor("vision_tower.patch_embed.proj.weight")
+                            || vb.contains_tensor("model.visual.patch_embed.proj.weight")
+                    };
+                    let decoder_arch = match arch.as_str() {
+                        "Qwen3_5ForConditionalGeneration" if !has_vision() => "Qwen3_5ForCausalLM",
+                        "Qwen3_5MoeForConditionalGeneration" if !has_vision() => "Qwen3_5MoeForCausalLM",
+                        name => name,
+                    };
+                    let (model, sep) = match decoder_arch {
                         "LlamaForCausalLM" => (
                             LLMModel::Llama(Arc::new(
                                 Llama::load(
@@ -2485,7 +2496,11 @@ impl DefaultPipeline {
             tool_config.start_token_str.as_str(),
             tool_config.end_token_str.as_str(),
         ];
-        let image_config = get_image_config(config)?;
+        let image_config = match &model {
+            // The text decoder can come from a conditional-generation export.
+            LLMModel::Qwen3_5(_) | LLMModel::Qwen3_5MoE(_) => None,
+            _ => get_image_config(config)?,
+        };
         let mut conversation = conversation;
         conversation.set_escape_tokens(DefaultConversation::collect_escape_tokens(
             &tokenizer,

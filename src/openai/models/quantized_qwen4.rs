@@ -131,7 +131,12 @@ impl Metadata {
         }
         let moe = QwenMoEConfig {
             moe_intermediate_size: self.size("expert_feed_forward_length")?,
-            shared_expert_intermediate_size: Some(self.size("expert_shared_feed_forward_length")?),
+            shared_expert_intermediate_size: self
+                .0
+                .get("qwen4exp.expert_shared_feed_forward_length")
+                .map(|value| value.to_u32().map(|n| n as usize))
+                .transpose()?
+                .filter(|&n| n > 0),
             num_experts: Some(experts),
             mlp_only_layers: Some(vec![]),
             decoder_sparse_step: Some(1),
@@ -522,17 +527,8 @@ impl Qwen4ForCausalLM {
             .dequantize(device)?
             .to_dtype(dtype)?;
         let embed_tokens = candle_nn::Embedding::new(emb, cfg.hidden_size);
-        let rotary_dtype = if cfg.higher_precision_required() {
-            DType::F32
-        } else {
-            dtype
-        };
-        let rotary = Arc::new(ScalingRotaryEmbedding::new(
-            rotary_dtype,
-            &cfg,
-            device,
-            true,
-        )?);
+        // GGUF Q/K normalization and rotation use F32 even for BF16 activations.
+        let rotary = Arc::new(ScalingRotaryEmbedding::new(DType::F32, &cfg, device, true)?);
         let loader = Loader {
             cfg: &cfg,
             q4: &q4,
@@ -567,17 +563,25 @@ impl Qwen4ForCausalLM {
             } else {
                 Qwen4AttnType::QSAAttention(loader.attention(&block, rotary.clone())?)
             };
-            let gate = block
-                .get(cfg.hidden_size, "ffn_gate_inp_shexp.weight")?
-                .dequantize(device)?
-                .to_dtype(dtype)?
-                .unsqueeze(0)?;
+            let (shared_gate, shared_expert) = if moe.shared_expert_intermediate_size.is_some() {
+                let gate = block
+                    .get(cfg.hidden_size, "ffn_gate_inp_shexp.weight")?
+                    .dequantize(device)?
+                    .to_dtype(dtype)?
+                    .unsqueeze(0)?;
+                (
+                    Some(LinearX::new(gate, None, &None, &None)),
+                    Some(loader.shared_expert(&block)?),
+                )
+            } else {
+                (None, None)
+            };
             layers.push(Qwen4DecoderLayer {
                 attn,
                 ple,
                 mlp: MoeOrMlp::Gguf(FusedMoe::load(vb, &prefix, moe, dtype, comm.clone())?),
-                shared_gate: Some(LinearX::new(gate, None, &None, &None)),
-                shared_expert: Some(loader.shared_expert(&block)?),
+                shared_gate,
+                shared_expert,
                 attn_hyper_connection: loader.hyper_connection(&block, "hc_attn", true)?,
                 mlp_hyper_connection: loader.hyper_connection(&block, "hc_ffn", true)?,
             });
@@ -708,6 +712,11 @@ mod tests {
             cfg.eos_token_id,
             Some(TokenID(Either::Left(Some(0))))
         ));
+        md.0.remove("qwen4exp.expert_shared_feed_forward_length");
+        let Some(MoEConfig::QwenMoE(moe)) = md.config(2, DType::BF16)?.moe_config else {
+            panic!("missing routed experts");
+        };
+        assert_eq!(moe.shared_expert_intermediate_size, None);
         md.0.insert("qwen4exp.expert_used_count".into(), Value::U32(257));
         assert!(md.config(2, DType::BF16).is_err());
         md.0.insert("qwen4exp.expert_used_count".into(), Value::U32(8));
