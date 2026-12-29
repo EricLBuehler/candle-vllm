@@ -343,6 +343,7 @@ pub struct GpuMemoryBudget {
 }
 
 pub struct WorkspaceBudgetParams {
+    pub use_flashinfer_workspace: bool,
     pub hidden_size: usize,
     pub num_attention_heads: usize,
     pub num_kv_layers: usize,
@@ -387,6 +388,7 @@ impl WorkspaceBudgetParams {
         Self {
             hidden_size: config.hidden_size,
             num_attention_heads: config.num_attention_heads,
+            use_flashinfer_workspace: config.uses_flashinfer(num_shards),
             num_kv_layers: config.kv_cache_num_layers().max(1),
             head_dim: config.get_head_size(),
             prefill_chunk_size,
@@ -401,7 +403,7 @@ impl WorkspaceBudgetParams {
 }
 
 pub fn compute_workspace_budget(params: &WorkspaceBudgetParams) -> GpuMemoryBudget {
-    let flashinfer_bytes: usize = if cfg!(feature = "flashinfer") {
+    let flashinfer_bytes: usize = if params.use_flashinfer_workspace {
         (512 + 128) * 1024 * 1024
     } else {
         0

@@ -492,7 +492,7 @@ impl Loader<'_> {
                 gdn_norm_weight,
                 gdn_norm_bias: None,
             },
-            false,
+            config.mtp_enabled,
         )
     }
 }
@@ -504,11 +504,14 @@ impl Qwen4ForCausalLM {
         kv_dtype: DType,
         comm: Rc<Comm>,
         decoder_layers: usize,
+        verify_width: Option<usize>,
         reporter: Arc<RwLock<ProgressReporter>>,
     ) -> Result<Self> {
         let device = vb.device();
         let md = Metadata(vb.first_content_metadata());
         let mut cfg = md.config(decoder_layers, kv_dtype)?;
+        cfg.mtp_enabled = verify_width.is_some();
+        cfg.mtp_max_verify_tokens = verify_width.unwrap_or(0);
         cfg.is_f16_mode = dtype == DType::F16;
         let q4 = resolve_qwen4_config(&cfg)?;
         let Some(MoEConfig::QwenMoE(moe)) = &cfg.moe_config else {

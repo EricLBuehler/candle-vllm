@@ -260,6 +260,17 @@ pub struct MergedParallelColumnLinear {
 }
 
 impl MergedParallelColumnLinear {
+    #[cfg(feature = "metal-graph")]
+    pub(super) fn graph_projection(&self) -> Option<(&LinearX, usize)> {
+        let [projection] = self.linears.as_slice() else {
+            return None;
+        };
+        let [gate, up] = self.output_splits.as_deref()? else {
+            return None;
+        };
+        (gate == up && projection.bias.is_none() && self.biases.iter().all(Option::is_none))
+            .then_some((&projection.linear, *gate))
+    }
     /// Load FP8 gate_up_proj with proper sharding for tensor parallelism.
     /// This function loads the packed gate_up weight and splits it into gate and up projections.
     pub fn load_fp8_gate_up_merged(
@@ -690,6 +701,14 @@ impl CustomOp1 for AllReduce {
 }
 
 impl TensorParallelRowLinear {
+    #[cfg(feature = "metal-graph")]
+    pub(super) fn graph_projection(&self) -> Option<&LinearX> {
+        #[cfg(feature = "nccl")]
+        if self.all_reduce.is_some() {
+            return None;
+        }
+        self.bias.is_none().then_some(&self.linear)
+    }
     /// A fused local projection may only replace the standard calls when
     /// there is no bias or collective left to apply before the output gate.
     #[cfg(feature = "cuda")]

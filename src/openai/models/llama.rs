@@ -57,9 +57,7 @@ impl Block {
         let attn = self
             .attn
             .forward(&x, attention_mask, input_positions, cache, input_metadata)?;
-        let (x, residual) = self.rms_2.forward_add(&attn, residual)?;
-        let mlp = self.mlp.forward(&x)?;
-        residual + mlp
+        self.mlp.forward_residual(&attn, residual, &self.rms_2)
     }
 
     fn load(

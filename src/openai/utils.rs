@@ -68,6 +68,7 @@ pub enum ServerBindAddr {
 
 pub enum ApiListener {
     Tcp(tokio::net::TcpListener),
+    #[cfg(unix)]
     Unix(tokio::net::UnixListener),
 }
 
@@ -127,6 +128,12 @@ pub fn resolve_server_bind_addr(host: &str, port: u16) -> Result<ServerBindAddr>
     Ok(ServerBindAddr::Tcp(sock_addr))
 }
 
+#[cfg(not(unix))]
+fn ensure_unix_socket_available(_path: &Path) -> Result<()> {
+    candle_core::bail!("Unix sockets require a Unix host. Use a TCP address instead.")
+}
+
+#[cfg(unix)]
 fn ensure_unix_socket_available(path: &Path) -> Result<()> {
     let listener = std::os::unix::net::UnixListener::bind(path).map_err(|e| {
         candle_core::Error::msg(format!(
@@ -198,6 +205,11 @@ pub async fn bind_api_listener(addr: &ServerBindAddr) -> Result<ApiListener> {
             .map_err(|e| {
                 candle_core::Error::msg(format!("Failed to bind API server to {sock_addr}: {e}"))
             }),
+        #[cfg(not(unix))]
+        ServerBindAddr::Unix(_) => {
+            candle_core::bail!("Unix sockets require a Unix host. Use a TCP address instead.")
+        }
+        #[cfg(unix)]
         ServerBindAddr::Unix(path) => tokio::net::UnixListener::bind(path)
             .map(ApiListener::Unix)
             .map_err(|e| {

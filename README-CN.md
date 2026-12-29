@@ -32,6 +32,15 @@
 curl -sSL https://ericlbuehler.github.io/candle-vllm/install.sh | bash
 ```
 
+**Windows x64（单张 GeForce 显卡）**
+
+在 PowerShell 中运行以下命令。安装脚本会检测显卡型号并校验下载的 ZIP 文件。详见 [Windows 安装与编译](docs/windows.md) 和 [WSL2 配置](docs/wsl.md)。
+```powershell
+irm https://github.com/EricLBuehler/candle-vllm/releases/latest/download/install.ps1 | iex
+```
+
+如需使用 Hugging Face 镜像，请将 `HF_ENDPOINT` 设为镜像的根地址。模型、分词器、聊天模板、草稿模型和 GGUF 分片均使用该地址。
+
 **方案 2 — 从源代码构建**
 ```bash
 git clone git@github.com:EricLBuehler/candle-vllm.git
@@ -360,7 +369,7 @@ export NCCL_P2P_DISABLE=1  # 禁用 P2P 以避免非法内存访问
 
 ### 投机解码：MTP 与 DFlash2
 
-Candle-vLLM 支持 Qwen3.5/3.6/3.8 系列目标模型的两种投机解码模式：
+Qwen3.5、Qwen3.6 和 Qwen3.8 支持内置 MTP 和外部 DFlash2。Qwen4 支持外部 DFlash2。
 
 - **内置 MTP（Multi-Token Prediction）：** 目标模型权重中包含 `mtp.*`，使用 `--mtp N`，或使用等价参数 `--num-speculative-tokens N`。
 - **外部 DFlash2：** 使用匹配的 DFlash2 草稿模型并传入 `--draft-model`。设置 `--draft-model` 后优先使用 DFlash2；`--num-speculative-tokens` 可选地覆盖草稿长度，否则使用草稿配置中的 `block_size - 1`。
@@ -383,7 +392,23 @@ candle-vllm --m /data/Qwen3.8-27B-FP8/ \
   --num-speculative-tokens 7 --d 0 --ui-server
 ```
 
-完整参数说明、API 示例、验证方法和吞吐说明见[投机解码文档](docs/speculative_decoding_cn.md)。
+**使用 DFlash2 加速 Qwen4**
+
+Qwen4-35B-A3B 的 FP8 和 Unsloth GGUF 版本均可使用配套的 [RadixArk DFlash2 草稿模型](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)。将 `--draft-model` 指向包含 `config.json` 和 safetensors 权重的目录。以下命令任选其一。
+
+```bash
+# FP8
+candle-vllm --m /data/Qwen4-35B-A3B-FP8 --d 0 \
+  --draft-model /data/Qwen4-35B-A3B-Dflash2 --ui-server
+
+# Unsloth GGUF
+candle-vllm --f /data/qwen4_unsloth_gguf/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --d 0 \
+  --draft-model /data/Qwen4-35B-A3B-Dflash2 --ui-server
+```
+
+该草稿模型默认每步最多提出 7 个候选 token。单请求解码时，CUDA Graph 会根据草稿置信度选择验证 2、4 或 7 个候选 token。如需将上限降至 4，可添加 `--num-speculative-tokens 4`。启用 DFlash2 后，前缀缓存会自动关闭。
+
+[API 请求与性能测试](docs/speculative_decoding_cn.md)
 
 ### 🌐 多节点推理
 

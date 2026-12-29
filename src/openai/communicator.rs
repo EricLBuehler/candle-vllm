@@ -85,6 +85,22 @@ pub enum MessageType {
         seq_len: usize,
         verify_payload: ForwardPayload,
     },
+    // Tensor-parallel Qwen4 uses a previously sampled anchor. Only the
+    // coordinator samples target logits and decides how many rows to keep.
+    RunDFlashDraft {
+        seq_id: usize,
+        anchor: u32,
+    },
+    VerifyDFlashBlock {
+        seq_id: usize,
+        start: usize,
+        ids: Vec<u32>,
+        table: Vec<u32>,
+    },
+    CommitDFlashBlock {
+        seq_id: usize,
+        accepted: usize,
+    },
     RunDFlashStep1(ForwardPayload),
     RunDFlashStep2 {
         anchor_token: u32,

@@ -1,0 +1,65 @@
+name: Windows CUDA
+
+on:
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: GeForce compute capability
+        required: true
+        type: choice
+        default: all
+        options: [all, '75', '86', '89', '120']
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: windows-x64-sm${{ matrix.sm }}
+    runs-on: windows-2022
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        # Releases always build the complete set. Manual builds can select one SM.
+        sm: ${{ fromJSON((!inputs.arch || inputs.arch == 'all') && '[75,86,89,120]' || format('[{0}]', inputs.arch)) }}
+    env:
+      CARGO_TARGET_DIR: D:\xt
+      CUDA_PATH: D:\cu
+      CUDA_COMPUTE_CAP: ${{ matrix.sm }}
+      FEATURES: ${{ matrix.sm == 75 && 'cuda' || 'cuda,cutlass' }}
+      CUDAFORGE_THREADS: "2"
+      CARGO_BUILD_JOBS: "3"
+      RAYON_NUM_THREADS: "2"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install CUDA 13.0.2
+        run: python .github/scripts/windows-cuda.py install
+      - name: Build and check MSVC imports
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          git config --global core.longpaths true
+          nvcc --version || exit /b 1
+          rustc -Vv
+          cargo build --locked --release --bin candle-vllm --features "%FEATURES%" || exit /b 1
+          dumpbin /dependents "%CARGO_TARGET_DIR%\release\candle-vllm.exe" || exit /b 1
+      - name: Package candle-vllm with CUDA runtime libraries
+        run: python .github/scripts/windows-cuda.py package
+      - name: Verify the packaged CLI without the CUDA toolkit on PATH
+        run: |
+          Expand-Archive -Path dist/*.zip -DestinationPath "$env:RUNNER_TEMP/candle-vllm"
+          $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
+          & "$env:RUNNER_TEMP/candle-vllm/candle-vllm.exe" --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP/candle-vllm/candle-vllm.exe" --help | Out-Null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candle-vllm-build-windows-x64-sm${{ matrix.sm }}
+          path: dist/*.zip
+          if-no-files-found: error
+          compression-level: 0

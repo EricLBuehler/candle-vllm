@@ -917,6 +917,7 @@ async fn main() -> Result<()> {
             ApiListener::Tcp(listener) => axum::serve(listener, app).await.map_err(|e| {
                 candle_core::Error::msg(format!("Chat API server error on TCP listener: {e}"))
             }),
+            #[cfg(unix)]
             ApiListener::Unix(listener) => axum::serve(listener, app).await.map_err(|e| {
                 candle_core::Error::msg(format!("Chat API server error on Unix listener: {e}"))
             }),
