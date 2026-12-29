@@ -55,7 +55,8 @@ impl CacheEngine {
     ) -> Result<Self> {
         // CPU KV offload is a CUDA-only path. Metal uses unified memory and
         // must not allocate or schedule a separate CPU swap tier.
-        let cpu_swap_enabled = cfg!(feature = "cuda") && !device.is_cpu();
+        let cpu_swap_enabled =
+            cfg!(feature = "cuda") && !device.is_cpu() && !model_config.is_deepseek_v4();
         if !cpu_swap_enabled {
             tracing::info!("CPU KV cache swapping disabled for non-CUDA device");
         }
@@ -126,8 +127,12 @@ impl CacheEngine {
         device: &Device,
         num_shards: usize,
     ) -> Result<Vec<KVCache>> {
+        // The model owns the hybrid V4 page pool. Avoid allocating a second dense KV cache.
+        if model_config.is_deepseek_v4() {
+            return Ok(Vec::new());
+        }
         let storage = cache_config.kvcache_dtype;
-        let per_layer_config = model_config.gemma4_per_layer_cache_config();
+        let per_layer_config = model_config.per_layer_cache_config();
         let dtype = if storage == KvCacheDtype::Q8_0 {
             let valid = |d: usize| (32..=256).contains(&d) && d % 32 == 0;
             let supported = match &per_layer_config {
@@ -215,7 +220,7 @@ impl CacheEngine {
         if let Some(ref configs) = per_layer_config {
             if !device.is_cpu() {
                 println!(
-                    "Using per-layer KV cache config for Gemma4: {} layers, max head_dim={}",
+                    "Using per-layer KV cache config: {} layers, max head_dim={}",
                     configs.len(),
                     configs.iter().map(|(_, hd)| *hd).max().unwrap_or(0)
                 );
@@ -433,7 +438,7 @@ impl CacheEngine {
 
         let block_size = cache_config.block_size;
         let num_kv_layers = model_config.kv_cache_num_layers();
-        let per_layer_config = model_config.gemma4_per_layer_cache_config();
+        let per_layer_config = model_config.per_layer_cache_config();
 
         let mut tq_layers = Vec::new();
         for layer_idx in 0..num_kv_layers {

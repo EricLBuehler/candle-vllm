@@ -1,7 +1,11 @@
-// src/tools/stream_parser.rs
 //! Streaming tool call parser — detects and buffers tool calls during streaming.
 //! Ported from xInfer (vllm.rs) server/parser.rs with tool-parser crate integration.
 
+const HY_START: &str = "<tool_calls:opensource>";
+const HY_END: &str = "</tool_calls:opensource>";
+const ATEM_START: &str = "<atem:function_calls>";
+const ATEM_END: &str = "</atem:function_calls>";
+// src/tools/stream_parser.rs
 use crate::tools::{Tool, ToolCall};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -35,6 +39,49 @@ pub enum ToolModelType {
     Gemma4,
     Qwen3VL,
     MiniMax,
+    HyV4Flash,
+    MuseGlimmer,
+}
+
+fn parse_hy_tool_calls(text: &str, tools: &[Tool]) -> Vec<ToolCall> {
+    fn parse_one(body: &str, tools: &[Tool]) -> Option<ToolCall> {
+        let mut fields = body.split("<arg_key:opensource>");
+        let name = fields.next()?.trim();
+        if name.is_empty() || name.contains('<') {
+            return None;
+        }
+        let properties = resolve_param_properties(name, tools);
+        let mut args = Map::new();
+        for part in fields {
+            let (key, value) = part.split_once("</arg_key:opensource>")?;
+            let raw = value
+                .trim()
+                .strip_prefix("<arg_value:opensource>")?
+                .strip_suffix("</arg_value:opensource>")?;
+            let types = properties
+                .and_then(|p| p.get(key))
+                .map(extract_schema_types)
+                .unwrap_or_default();
+            let value = if types.len() == 1 && types[0] == "string" {
+                Value::String(raw.into())
+            } else {
+                coerce_param_value(raw, &types)
+            };
+            args.insert(key.into(), value);
+        }
+        Some(crate::tools::new_tool_call(
+            crate::tools::generate_tool_call_id(),
+            name.to_owned(),
+            Value::Object(args).to_string(),
+        ))
+    }
+    text.split("<tool_call:opensource>")
+        .skip(1)
+        .filter_map(|part| {
+            let (body, _) = part.split_once("</tool_call:opensource>")?;
+            parse_one(body, tools)
+        })
+        .collect()
 }
 
 /// Look up the JSON schema for a parameter from a tool's properties definition.
@@ -423,6 +470,22 @@ impl ToolConfig {
                 start_is_special: false,
                 end_is_special: false,
             },
+            ToolModelType::HyV4Flash => ToolConfig {
+                start_token_ids: start_ids,
+                end_token_ids: end_ids,
+                start_token_str: HY_START.into(),
+                end_token_str: HY_END.into(),
+                start_is_special: false,
+                end_is_special: false,
+            },
+            ToolModelType::MuseGlimmer => ToolConfig {
+                start_token_ids: start_ids,
+                end_token_ids: end_ids,
+                start_token_str: ATEM_START.into(),
+                end_token_str: ATEM_END.into(),
+                start_is_special: false,
+                end_is_special: false,
+            },
             ToolModelType::MiniMax => ToolConfig {
                 // MiniMax tokenizer ships dedicated tool envelope tokens:
                 //   200052 => <minimax:tool_call>
@@ -687,6 +750,7 @@ pub struct StreamToolParser {
 /// Reasoning marker pairs: (start, end)
 const REASONING_MARKERS: &[(&str, &str)] = &[
     ("<think>", "</think>"),
+    ("<think:opensource>", "</think:opensource>"),
     ("<|think|>", "<|/think|>"),
     ("[THINK]", "[/THINK]"),
     ("<thought>", "</thought>"),
@@ -923,6 +987,46 @@ impl StreamToolParser {
         std::mem::take(&mut self.saw_buffer_parse_activity)
     }
 
+    // Muse removes the recipient headers between commentary and calls. An
+    // opener can therefore start anywhere, even in the last token of prose.
+    // In Normal mode hold only a possible split opener. Once confirmed, keep
+    // the XML out of content until the model-specific parser can read it.
+    async fn process_xml_chunk(&mut self, text: &str) -> StreamResult {
+        self.buffer.push_str(text);
+        if self.state == ParserState::Normal {
+            if self.in_code_block || (self.in_reasoning() && !self.detect_tools_in_reasoning) {
+                return StreamResult::Content(std::mem::take(&mut self.buffer));
+            }
+            if let Some(start) = self.buffer.find(&self.config.start_token_str) {
+                self.state = ParserState::Buffering;
+                if start > 0 {
+                    return StreamResult::Content(self.buffer.drain(..start).collect());
+                }
+            } else {
+                let end = self
+                    .buffer
+                    .rfind('<')
+                    .filter(|&i| self.config.start_token_str.starts_with(&self.buffer[i..]))
+                    .unwrap_or(self.buffer.len());
+                return StreamResult::Content(self.buffer.drain(..end).collect());
+            }
+        }
+
+        // A chunk may join the close of one call to the start of the next.
+        // Retain both until a complete boundary so neither tag is split off.
+        if self.buffer.trim_end().ends_with(&self.config.end_token_str)
+            && self.has_complete_tool_envelope()
+        {
+            let calls = self.parse_complete_with_fallback(&self.buffer).await;
+            if !calls.is_empty() {
+                self.buffer.clear();
+                self.state = ParserState::Normal;
+                return StreamResult::ToolCalls(calls);
+            }
+        }
+        StreamResult::Buffering
+    }
+
     /// Process a single incoming token.
     /// Returns StreamResult indicating what action to take.
     pub async fn process_token(&mut self, token_id: u32, token_text: &str) -> StreamResult {
@@ -939,6 +1043,9 @@ impl StreamToolParser {
             self.update_reasoning_state(token_text);
         }
 
+        if matches!(self.config.start_token_str.as_str(), HY_START | ATEM_START) {
+            return self.process_xml_chunk(token_text).await;
+        }
         match self.state.clone() {
             ParserState::Normal => {
                 // Don't detect tool-call starts inside code blocks.
@@ -1077,6 +1184,14 @@ impl StreamToolParser {
     /// Tries to build tool calls first; if unsuccessful, returns buffered text for flushing.
     pub async fn finalize_buffered_tool_calls(&mut self) -> Option<BufferedFinalizeResult> {
         if !matches!(self.state, ParserState::Buffering) {
+            // A trailing "<" or other unconfirmed XML prefix is still prose.
+            if matches!(self.config.start_token_str.as_str(), HY_START | ATEM_START)
+                && !self.buffer.is_empty()
+            {
+                return Some(BufferedFinalizeResult::FlushBuffer(std::mem::take(
+                    &mut self.buffer,
+                )));
+            }
             return None;
         }
 
@@ -1466,6 +1581,17 @@ impl StreamToolParser {
         }
         let inner = self.buffer[inner_start..inner_end].trim();
 
+        if self.config.start_token_str == HY_START {
+            return inner.ends_with("</tool_call:opensource>")
+                && inner.matches("<tool_call:opensource>").count()
+                    == parse_hy_tool_calls(inner, &self.tools).len();
+        }
+        if self.config.start_token_str == ATEM_START {
+            return inner.contains("<atem:invoke ")
+                && inner.ends_with("</atem:invoke>")
+                && inner.matches("<atem:parameter ").count()
+                    == inner.matches("</atem:parameter>").count();
+        }
         // MiniMax XML style: <minimax:tool_call><invoke name="..."><parameter name="...">...</parameter></invoke></minimax:tool_call>
         if block.contains("<invoke ") || block.contains("<parameter name=") {
             let Some(invoke_start) = block.find("<invoke ") else {
@@ -1569,6 +1695,13 @@ impl StreamToolParser {
     }
 
     pub async fn parse_complete_with_fallback(&self, text: &str) -> Vec<ToolCall> {
+        if self.config.start_token_str == HY_START {
+            return parse_hy_tool_calls(text, &self.tools);
+        }
+        if self.config.start_token_str == ATEM_START {
+            let xml = text.replace("<atem:", "<").replace("</atem:", "</");
+            return parse_minimax_xml_tool_calls(&xml, &self.tools);
+        }
         if self.parse_strategy == "gemma4" {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 Self::parse_gemma4_tool_calls(text)
@@ -1720,7 +1853,11 @@ impl StreamToolParser {
                     "qwen"
                 }
             }
-            ToolModelType::Gemma | ToolModelType::Gemma3 | ToolModelType::Gemma4 => "json",
+            ToolModelType::Gemma
+            | ToolModelType::Gemma3
+            | ToolModelType::Gemma4
+            | ToolModelType::HyV4Flash
+            | ToolModelType::MuseGlimmer => "json",
             ToolModelType::LLaMa4 => "pythonic",
             ToolModelType::Phi | ToolModelType::Phi4 => "qwen",
             ToolModelType::GLM4
@@ -4176,6 +4313,132 @@ Some markdown text here.</parameter>
             "meta-llama/Llama-3.2-3B-Instruct",
         );
         assert_eq!(name, "llama");
+    }
+
+    #[test]
+    fn hy_v4_flash_parses_multiple_tool_calls() {
+        let calls=parse_hy_tool_calls(concat!(
+          "<tool_calls:opensource><tool_call:opensource>weather",
+          "<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource>",
+          "</tool_call:opensource><tool_call:opensource>time</tool_call:opensource></tool_calls:opensource>"
+        ),&[]);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0].function.arguments.as_deref(),
+            Some(r#"{"city":"Paris"}"#)
+        );
+        assert_eq!(calls[1].function.name, "time");
+        assert!(parse_hy_tool_calls("<tool_call:opensource>time", &[]).is_empty());
+    }
+
+    async fn muse_stream(chunks: &[&str]) -> (String, Vec<ToolCall>) {
+        let model = ToolModelType::MuseGlimmer;
+        let search = crate::tools::function_tool("search", "Search files")
+            .param("query", "string", "Pattern", true)
+            .param("context", "integer", "Lines", false)
+            .build();
+        let mut parser = StreamToolParser::new_with_config(
+            &model,
+            String::new(),
+            ToolConfig::for_model_type(&model),
+            vec![search],
+            None,
+        );
+        let mut text = String::new();
+        let mut calls = Vec::new();
+        for chunk in chunks {
+            match parser.process_token(0, chunk).await {
+                StreamResult::Content(s) | StreamResult::FlushBuffer(s) => text.push_str(&s),
+                StreamResult::Buffering => {}
+                StreamResult::ToolCalls(batch) => calls.extend(batch),
+            }
+        }
+        match parser.finalize_buffered_tool_calls().await {
+            Some(BufferedFinalizeResult::ToolCalls(batch)) => calls.extend(batch),
+            Some(BufferedFinalizeResult::FlushBuffer(s)) => text.push_str(&s),
+            None => {}
+        }
+        (text, calls)
+    }
+
+    #[tokio::test]
+    async fn muse_stream_separates_inline_atem_calls_from_progress() {
+        let progress = "Checking the diff — searching for both markers.";
+        let query =
+            "x-xinfer-lenient|x-candle-vllm-lenient|build_tool_schema_map|filter_tool_calls";
+        let search = |q: &str| {
+            format!(
+                r#"<atem:function_calls>
+<atem:invoke name="search">
+<atem:parameter name="query">{q}</atem:parameter>
+<atem:parameter name="context">3</atem:parameter>
+</atem:invoke>
+</atem:function_calls>"#
+            )
+        };
+        let input = format!("{progress}{}{}", search("lenient"), search(query));
+        // Split both tags, join commentary to '<', and join the end of one
+        // envelope to the next. Also cover a whole response in one chunk.
+        for width in [1, 4, 11, progress.len() + 1, input.len()] {
+            let chars: Vec<_> = input
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain([input.len()])
+                .collect();
+            let chunks: Vec<_> = (0..chars.len() - 1)
+                .step_by(width)
+                .map(|i| &input[chars[i]..chars[(i + width).min(chars.len() - 1)]])
+                .collect();
+            let (text, calls) = muse_stream(&chunks).await;
+            assert_eq!(text, progress, "width {width}");
+            assert_eq!(calls.len(), 2, "width {width}");
+            for (call, pattern) in calls.iter().zip(["lenient", query]) {
+                assert_eq!(call.function.name, "search");
+                let args: Value =
+                    serde_json::from_str(call.function.arguments.as_deref().unwrap()).unwrap();
+                assert_eq!(args, serde_json::json!({"query":pattern,"context":3}));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn muse_stream_releases_false_prefixes_and_keeps_literal_text() {
+        let chunks = [
+            "if x <",
+            " 2 and <",
+            "at",
+            "em:other>\n",
+            "```xml\n",
+            ATEM_START,
+            "\n```",
+            "\ntrailing <",
+        ];
+        let (text, calls) = muse_stream(&chunks).await;
+        assert!(calls.is_empty());
+        assert_eq!(text, chunks.concat());
+    }
+
+    #[tokio::test]
+    async fn muse_glimmer_parses_atem_invocations() {
+        let model = ToolModelType::MuseGlimmer;
+        let tools = vec![crate::tools::function_tool("weather", "desc").build()];
+        let parser = StreamToolParser::new_with_config(
+            &model,
+            String::new(),
+            ToolConfig::for_model_type(&model),
+            tools,
+            None,
+        );
+        let text = r#"<atem:function_calls><atem:invoke name="weather"><atem:parameter name="city">Beijing</atem:parameter></atem:invoke></atem:function_calls>"#;
+        let calls = parser.parse_complete_with_fallback(text).await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "weather");
+        assert!(calls[0]
+            .function
+            .arguments
+            .as_deref()
+            .unwrap()
+            .contains("Beijing"));
     }
 
     #[tokio::test]

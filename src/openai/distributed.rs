@@ -690,6 +690,54 @@ impl CustomOp1 for AllReduce {
 }
 
 impl TensorParallelRowLinear {
+    /// A fused local projection may only replace the standard calls when
+    /// there is no bias or collective left to apply before the output gate.
+    #[cfg(feature = "cuda")]
+    pub(super) fn try_gated_swiglu(
+        &self,
+        x: &Tensor,
+        gate: &TensorParallelColumnLinear,
+        up: &TensorParallelColumnLinear,
+        router: &LinearX,
+    ) -> Result<Option<Tensor>> {
+        #[cfg(feature = "nccl")]
+        if self.all_reduce.is_some() {
+            return Ok(None);
+        }
+        let [LinearX::Linear(g), LinearX::Linear(u), LinearX::Linear(d), LinearX::Linear(r)] =
+            [&gate.linear, &up.linear, &self.linear, router]
+        else {
+            return Ok(None);
+        };
+        if gate.bias.is_some()
+            || up.bias.is_some()
+            || self.bias.is_some()
+            || [g, u, d, r].iter().any(|l| l.bias().is_some())
+        {
+            return Ok(None);
+        }
+        attention_rs::qwen4::try_shared_decode(x, g.weight(), u.weight(), d.weight(), r.weight())
+    }
+
+    /// Run the local row-parallel shard without the collective. DeepSeek V4
+    /// performs its output reduction in FP32 immediately before HC post.
+    pub fn forward_local(&self, x: &Tensor) -> Result<Tensor> {
+        self.linear.forward(x)
+    }
+
+    /// Keep the collective and bias in FP32 before casting the combined projection.
+    pub fn reduce_local_f32(&self, xs: Tensor, output_dtype: DType) -> Result<Tensor> {
+        let mut xs = xs.to_dtype(DType::F32)?;
+        #[cfg(feature = "nccl")]
+        if let Some(all_reduce) = &self.all_reduce {
+            xs = xs.apply_op1_no_bwd(all_reduce)?;
+        }
+        if let Some(bias) = &self.bias {
+            xs = xs.broadcast_add(&bias.to_dtype(DType::F32)?)?;
+        }
+        xs.to_dtype(output_dtype)
+    }
+
     #[allow(unused_variables)]
     pub fn new(linear: LinearX, comm: Rc<Comm>, dtype: DType) -> Self {
         #[cfg(feature = "nccl")]
@@ -1790,4 +1838,44 @@ impl VocabParallelLinear {
 
         Ok(logits)
     }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn gated_swiglu_preserves_projection_and_row_bias() -> Result<()> {
+    use super::models::linear::Linear as Dense;
+    let Ok(dev) = candle_core::Device::new_cuda(0) else {
+        return Ok(());
+    };
+    if attention_rs::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0) < 80 {
+        return Ok(());
+    }
+    let zeros = |shape| Tensor::zeros(shape, DType::BF16, &dev);
+    let x = zeros((1, 64))?;
+    let gate = TensorParallelColumnLinear::new(LinearX::Linear(Dense::new(zeros((32, 64))?, None)));
+    let router = LinearX::Linear(Dense::new(zeros((1, 64))?, None));
+    let mut down = TensorParallelRowLinear {
+        linear: LinearX::Linear(Dense::new(zeros((64, 32))?, None)),
+        #[cfg(feature = "nccl")]
+        all_reduce: None,
+        bias: None,
+        dtype: DType::BF16,
+    };
+    let run = |row: &TensorParallelRowLinear,
+               gate: &TensorParallelColumnLinear,
+               router: &LinearX| { row.try_gated_swiglu(&x, gate, gate, router) };
+    assert!(run(&down, &gate, &router)?.is_some());
+    let biased_router = LinearX::Linear(Dense::new(
+        zeros((1, 64))?,
+        Some(Tensor::ones(1, DType::BF16, &dev)?),
+    ));
+    assert!(run(&down, &gate, &biased_router)?.is_none());
+    let biased_gate = TensorParallelColumnLinear::new(LinearX::Linear(Dense::new(
+        zeros((32, 64))?,
+        Some(Tensor::ones(32, DType::BF16, &dev)?),
+    )));
+    assert!(run(&down, &biased_gate, &router)?.is_none());
+    down.bias = Some(Tensor::ones(64, DType::BF16, &dev)?);
+    assert!(run(&down, &gate, &router)?.is_none());
+    Ok(())
 }

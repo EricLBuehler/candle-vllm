@@ -936,7 +936,7 @@ impl BlockEngine {
             new_table.push_back(self.gpu_allocator.allocate());
         }
         self.block_tables.insert(seq_id, new_table);
-        sequence.deref_mut().set_num_cached_tokens(0);
+        sequence.deref_mut().set_prefix_hit_tokens(0);
         sequence.deref_mut().set_mamba_prefix_hash(None);
         sequence.deref_mut().clear_mamba_prefix_warmup();
         true
@@ -1009,7 +1009,7 @@ impl BlockEngine {
         self.block_tables.insert(seq_id, new_table);
         sequence
             .deref_mut()
-            .set_num_cached_tokens(full_blocks * self.block_size);
+            .set_prefix_hit_tokens(full_blocks * self.block_size);
         sequence
             .deref_mut()
             .set_mamba_prefix_hash(Some(target_hash));
@@ -1434,7 +1434,7 @@ impl BlockEngine {
                     }
                 }
             }
-            seq.deref_mut().set_num_cached_tokens(cached_tokens);
+            seq.deref_mut().set_prefix_hit_tokens(cached_tokens);
             let prefill_end =
                 seq.deref().deref().prefill_chunk_tokens(prefill_chunk_size) + cached_tokens;
             let required_blocks = if prefill_chunk_size == 0 {
@@ -1448,7 +1448,7 @@ impl BlockEngine {
         }
 
         for (idx, seq) in seqs.iter().enumerate() {
-            seq.deref_mut().set_num_cached_tokens(cached_tokens);
+            seq.deref_mut().set_prefix_hit_tokens(cached_tokens);
             let table = block_table.clone();
             if idx > 0 {
                 let hash = (*seqs[0]).deref().get_mamba_prefix_hash();

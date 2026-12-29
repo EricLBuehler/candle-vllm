@@ -416,7 +416,7 @@ impl Scheduler {
         for group in to_free {
             for seq in group.get_seqs().values() {
                 let seq_id = seq.deref().get_id();
-                self.remember_finished_cached_tokens(seq_id, seq.deref().get_num_cached_tokens());
+                self.remember_finished_cached_tokens(seq_id, seq.deref().prefix_hit_tokens());
                 let full_blocks = seq.deref().computed_len() / self.block_engine.get_block_size();
                 let block_id = self
                     .block_engine
@@ -442,7 +442,7 @@ impl Scheduler {
                     .get_seqs()
                     .values()
                     .find(|seq| seq.deref().get_id() == seq_id)
-                    .map(|seq| seq.deref().get_num_cached_tokens())
+                    .map(|seq| seq.deref().prefix_hit_tokens())
             })
             .or_else(|| self.finished_cached_tokens.get(&seq_id).copied())
     }

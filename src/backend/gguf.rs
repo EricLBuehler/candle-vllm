@@ -424,6 +424,10 @@ fn bpe_tokenizer(p: &PropsGGUF) -> Result<(Tokenizer, TokenizerKind)> {
     let PropsGGUF { eos, bos, unk, .. } = *p;
 
     let mut bpe = BpeBuilder::new().vocab_and_merges(vocab, merges);
+    if p.pre.as_deref() == Some("inkling2") {
+        // Muse Glimmer's Inkling2 tokenizer ignores BPE merges.
+        bpe = bpe.ignore_merges(true);
+    }
     if let Some(unk) = unk {
         bpe = bpe.unk_token(p.tokens[unk as usize].to_string());
     };
@@ -436,7 +440,13 @@ fn bpe_tokenizer(p: &PropsGGUF) -> Result<(Tokenizer, TokenizerKind)> {
         None,
     )?;
 
-    let pattern = if p.pre.as_deref() == Some("qwen4") {
+    let pattern = if p.pre.as_deref() == Some("inkling2") {
+        concat!(
+            r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
+            r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
+            r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+        )
+    } else if p.pre.as_deref() == Some("qwen4") {
         // Keep combining marks with letters, as in Qwen4's pre-tokenizer.
         r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
     } else {

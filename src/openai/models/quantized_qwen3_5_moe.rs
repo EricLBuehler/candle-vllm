@@ -175,7 +175,7 @@ impl FusedMoe {
                 self.dtype,
             )?
         };
-        let mut ys = ys.reshape((num_tokens, (), hidden_dim))?.sum(D::Minus2)?;
+        let mut ys = attention_rs::moe::sum_experts(&ys.reshape((num_tokens, (), hidden_dim))?)?;
         if ys.dtype() != self.dtype {
             ys = ys.to_dtype(self.dtype)?;
         }

@@ -117,10 +117,9 @@ fn normalize_template_source(source: &str) -> String {
     // the rendered prompt.
     static GENERATION_TAG_RE: OnceLock<Regex> = OnceLock::new();
     let generation_tag_re = GENERATION_TAG_RE.get_or_init(|| {
-        Regex::new(r"(?m)^\s*\{%-?\s*(?:end)?generation\s*-?%\}\s*$")
-            .expect("valid generation tag regex")
+        Regex::new(r"\{%(-?)\s*(?:end)?generation\s*(-?)%\}").expect("valid generation tag regex")
     });
-    let source = generation_tag_re.replace_all(source, "");
+    let source = generation_tag_re.replace_all(source, "{#${1} generation ${2}#}");
 
     static TOJSON_ENSURE_ASCII_RE: OnceLock<Regex> = OnceLock::new();
     let regex = TOJSON_ENSURE_ASCII_RE.get_or_init(|| {
@@ -193,8 +192,9 @@ pub struct DefaultConversation {
     inner: ChatTemplate,
 }
 
-const REASONING_BLOCK_PAIRS: [(&str, &str); 5] = [
+const REASONING_BLOCK_PAIRS: [(&str, &str); 6] = [
     ("<think>", "</think>"),
+    ("<think:opensource>", "</think:opensource>"),
     ("<|think|>", "<|/think|>"),
     ("[THINK]", "[/THINK]"),
     ("<thought>", "</thought>"),
@@ -486,11 +486,22 @@ impl ChatTemplate {
             .get_template("candle-vllm")
             .map_err(ApplyChatTemplateError::GetTemplateError)?;
 
-        let render_messages = self.escaped_messages_for_render();
+        let mut render_messages = self.escaped_messages_for_render();
+        // Muse escapes special tokens in plain text, including expanded image patches.
+        let mut restore = Vec::new();
+        if self.preserve_tokens.iter().any(|t| t == "<|patch|>") {
+            for message in render_messages.iter_mut().filter(|m| m.num_images > 0) {
+                for marker in &self.preserve_tokens {
+                    let key = uuid::Uuid::new_v4().simple().to_string();
+                    message.content = message.content.replace(marker, &key);
+                    restore.push((key, marker));
+                }
+            }
+        }
         if log {
             tracing::info!("messages {:?}", render_messages);
         }
-        template
+        let mut prompt = template
             .render(context! {
               messages => render_messages,
               add_generation_prompt => add_generation_prompt,
@@ -504,7 +515,11 @@ impl ChatTemplate {
                   .unwrap_or(Value::from("medium")),
               tools => tools,
             })
-            .map_err(ApplyChatTemplateError::RenderTemplateError)
+            .map_err(ApplyChatTemplateError::RenderTemplateError)?;
+        for (key, marker) in restore {
+            prompt = prompt.replace(&key, marker);
+        }
+        Ok(prompt)
     }
 
     pub fn apply_chat_template(

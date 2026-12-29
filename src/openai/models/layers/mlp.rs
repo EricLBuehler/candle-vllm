@@ -38,6 +38,38 @@ pub struct Mlp {
 }
 
 impl Mlp {
+    /// Apply a sigmoid output gate to a shared expert.
+    pub(crate) fn forward_gated(
+        &self,
+        xs: &Tensor,
+        router: &crate::openai::models::linear::LinearX,
+    ) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        if matches!(self.act_fn, candle_nn::Activation::Silu) {
+            if let GateUpProjection::Separate { gate_proj, up_proj } = &self.gate_up_proj {
+                if let Some(out) = self
+                    .down_proj
+                    .try_gated_swiglu(xs, gate_proj, up_proj, router)?
+                {
+                    return Ok(out);
+                }
+            }
+        }
+        candle_nn::ops::sigmoid(&router.forward(xs)?)?.broadcast_mul(&self.forward(xs)?)
+    }
+
+    pub(in crate::openai::models) fn from_packed_projections(
+        gate_up: MergedParallelColumnLinear,
+        down_proj: TensorParallelRowLinear,
+        act_fn: candle_nn::Activation,
+    ) -> Self {
+        Self {
+            gate_up_proj: GateUpProjection::Packed(gate_up),
+            down_proj,
+            act_fn,
+        }
+    }
+
     pub(in crate::openai::models) fn from_projections(
         gate_proj: TensorParallelColumnLinear,
         up_proj: TensorParallelColumnLinear,

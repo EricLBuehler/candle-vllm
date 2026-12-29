@@ -81,11 +81,10 @@ candle-vllm --d 0,1 --m /home/data/Qwen3.5-35B-A3B-GGUF/ --ui-server
 
 ## 📈 性能
 
-> 不同模型、权重格式和 GPU 下的解码速度参考。
-
 | 模型 | 格式 | 参数规模 | 硬件 | 解码速度 |
 |---|---|---:|---|---:|
 | Ministral-3-3B（多模态） | ISQ（BF16→Q4K） | 3B | A100 | **193.67 tok/s** |
+| Ministral-3-3B-Reasoning-2512 | ISQ（BF16→Q4K） | 3B | Hopper | **257.93 tok/s** |
 | Qwen3-VL-8B-Instruct（多模态） | Q8_0 | 8B | A100 | **112.51 tok/s** |
 | Llama-3.1-8B | ISQ（BF16→Q4K） | 8B | A100 | **133.10 tok/s** |
 | DeepSeek-R1-0528-Qwen3-8B | Q4_K_M | 8B | A100 | **161.60 tok/s** |
@@ -94,14 +93,17 @@ candle-vllm --d 0,1 --m /home/data/Qwen3.5-35B-A3B-GGUF/ --ui-server
 | Qwen3-30B-A3B | NVFP4 | 30B MoE | RTX 5090 | **197.29 tok/s** |
 | Qwen3-30B-A3B | NVFP4（软件 FP4） | 30B MoE | V100 | **72.86 tok/s** |
 | Qwen3-Next-80B | AWQ | 80B MoE | Hopper | **90 tok/s** |
-| Qwen3.5/3.6/3.8-27B | Q4_K_M / IQ4（GGUF） | 27B Dense | 未注明 | **61.9 tok/s** |
-| Qwen3.5/3.6/3.8-27B | FP8 | 27B Dense | Hopper | **52.2 tok/s** |
-| Qwen3.6-35B-A3B | FP8 | 35B MoE | Hopper | **120 tok/s** |
-| Qwen4-35B-A3B-FP8 | FP8 MoE + FP8 PLE（主机 RAM） | 35B（激活 3B） | Hopper | **86.49 tok/s** |
-| Qwen4-35B-A3B | Unsloth GGUF UD-Q4_K_XL | 35B（激活 3B） | Hopper | **86.25 tok/s** |
-| GLM4.7 Flash | NVFP4（软件 FP4） | 30B MoE | Hopper | **79 tok/s** |
-| Gemma4-31B | ISQ（BF16→Q4K） | 31B Dense | Hopper | **55 tok/s** |
+| Qwen3.8-27B | Q4_K_M（GGUF） | 27B Dense | Hopper | **68.88 tok/s** |
+| Qwen3.8-27B | FP8 | 27B Dense | Hopper | **52.37 tok/s** |
+| Qwen3.5-35B-A3B | GGUF Q3_K_M | 35B MoE | Hopper | **135.31 tok/s** |
+| Qwen3.6-35B-A3B | FP8 | 35B MoE | Hopper | **151.84 tok/s** |
+| Qwen4-35B-A3B-FP8 | FP8 MoE + FP8 PLE（主机 RAM） | 35B（激活 3B） | Hopper | **119.74 tok/s** |
+| Qwen4-35B-A3B | Unsloth GGUF UD-Q4_K_XL | 35B（激活 3B） | Hopper | **118.24 tok/s** |
+| Muse-Glimmer-1.5-30B | GGUF UD-IQ3_XXS | 30B Dense | Hopper | **73.38 tok/s** |
+| GLM4.7 Flash | NVFP4（软件 FP4） | 30B MoE | Hopper | **103.00 tok/s** |
+| Gemma-4-31B-it | ISQ（BF16→Q4K） | 31B Dense | Hopper | **41.60 tok/s** |
 | Gemma4-26B-A4B | NVFP4 | 26B MoE | RTX 5090 | **137.23 tok/s** |
+| Gemma-4-26B-A4B-it | NVFP4（软件 FP4） | 26B MoE | Hopper | **88.50 tok/s** |
 | MiniMax-M2.5 | NVFP4（软件 FP4，TP=2） | 229B MoE | Hopper | **64.50 tok/s** |
 
 <details>
@@ -143,6 +145,9 @@ candle-vllm --d 0,1 --m /home/data/Qwen3.5-35B-A3B-GGUF/ --ui-server
 - 支持 MXFP4/NVFP4 模型
 - 支持 GPTQ/AWQ/Marlin 模型，包括 pack-quantized AWQ MoE
 - 支持 DeepSeek V3.2 和 GLM-5.2 FP8 模型
+- 支持 DeepSeek V4 Flash 的稀疏注意力、MXFP4 专家权重和 W2 在线量化
+- 支持 Muse Glimmer 1.5 的文本、图像和流式工具调用，可加载混合量化 GGUF 及 BF16 或 compressed-tensors FP8 Safetensors 权重
+- 支持 Hy4.1 Flash 的图文推理、稀疏 MLA 和内存映射的 Engram 表
 
 ---
 
@@ -170,6 +175,12 @@ candle-vllm --d 0,1,2,3,4,5,6,7 --m zai-org/GLM-5.2-FP8 --ui-server
 
 # 未量化 Safetensors（多 GPU）
 candle-vllm --d 0,1 --w /home/Qwen3-30B-A3B-Instruct-2507/
+
+# Hy4.1 Flash（BF16，多 GPU）
+candle-vllm --m /data/Hy4.1-flash --d 0,1,2,3,4,5,6,7 --dtype bf16
+
+# Muse Glimmer（含视觉权重的 Safetensors）
+candle-vllm --m /data/Muse-Glimmer-1.5-30B --d 0
 
 # ISQ 即时量化
 candle-vllm --m Qwen/Qwen3.8-27B --isq q4k
@@ -202,6 +213,9 @@ candle-vllm --m GadflyII/GLM-4.7-Flash-NVFP4 --ui-server
 
 # MXFP4
 candle-vllm --m nm-testing/Qwen3-30B-A3B-MXFP4A16 --ui-server
+
+# DeepSeek V4 Flash（双卡，MXFP4 路由专家加载时量化为 W2）
+candle-vllm --m /data/DeepSeek-V4-Flash --d 0,1 --isq w2 --kv-fraction 0.15 --dtype bf16
 ```
 
 </details>
@@ -219,6 +233,9 @@ candle-vllm --f /home/data/Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf --ui-server
 # 本地目录（自动检测 GGUF，按需加载 mmproj 视觉文件）
 candle-vllm --m /home/data/Qwen3.5-35B-A3B-GGUF/ --ui-server
 
+# Muse Glimmer GGUF（图像输入需在同一目录放置匹配的 mmproj*.gguf）
+candle-vllm --m /data/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf --d 0
+
 # 从 HuggingFace 下载（精确文件）
 candle-vllm --m unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF --f Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf --ui-server
 
@@ -234,6 +251,8 @@ candle-vllm --m Qwen/QwQ-32B-GGUF --f qwq-32b-q4_k_m.gguf --ui-server
 ```
 
 **多分片 GGUF：** 分片 GGUF 文件（如 `model-00001-of-00005.gguf`）支持自动发现 — 本地（从同一目录）和远程（从 HuggingFace 仓库）均可。当 `--f` 为子文件夹名（不以 `.gguf` 结尾）时，会下载该远程子文件夹中的所有 GGUF 文件。视觉塔辅助文件（`mmproj*.gguf`）在多模态模型中按需加载。
+
+Muse GGUF 可选用两个 CUDA 加速选项。`CANDLE_VLLM_GGUF_REPACK_IQ3_S=1` 会在加载时无损重排 IQ3_S 权重，增加显存占用。`CANDLE_VLLM_GGUF_FP8_PREFILL=1` 在预填充时使用 FP8，可能改变生成结果。
 
 </details>
 

@@ -570,7 +570,7 @@ impl FusedMoe {
             &expert_ids,
             is_prefill,
         )?;
-        ys = ys.reshape((num_tokens, (), hidden_dim))?.sum(D::Minus2)?;
+        ys = attention_rs::moe::sum_experts(&ys.reshape((num_tokens, (), hidden_dim))?)?;
         if ys.dtype() != self.dtype {
             ys = ys.to_dtype(self.dtype)?;
         }

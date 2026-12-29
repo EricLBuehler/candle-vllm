@@ -168,6 +168,7 @@ fn mtp_quant_config(vb: &VarBuilder, main_quant: Option<&QuantConfig>) -> Option
         desc_act: None,
         checkpoint_format: None,
         weight_block_size: None,
+        scale_fmt: None,
         format: None,
         config_groups: None,
         quantized_layers: None,

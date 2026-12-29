@@ -208,6 +208,7 @@ impl RenderedPromptRepairer {
 
         let known_markers = [
             ("<think>", "</think>"),
+            ("<think:opensource>", "</think:opensource>"),
             ("<thinking>", "</thinking>"),
             ("<reasoning>", "</reasoning>"),
             ("<reflection>", "</reflection>"),

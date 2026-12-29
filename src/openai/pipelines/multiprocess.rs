@@ -249,6 +249,7 @@ impl LLMEngine {
     fn rebuild_inputs_from_payload(
         payload: &ForwardPayload,
         device: &Device,
+        host_pages: bool,
     ) -> Result<PreparedInputs> {
         let length = payload.input_ids.len();
         let tokens = Tensor::from_vec(payload.input_ids.clone(), (length,), device)?;
@@ -301,14 +302,16 @@ impl LLMEngine {
             slot_mapping,
             block_tables,
             // QSA prefill needs host page IDs. Reuse the rows already sent for the device table.
-            block_tables_host: (payload.is_prefill && payload.block_tables_cols > 0).then(|| {
-                payload
-                    .block_tables_flat
-                    .chunks_exact(payload.block_tables_cols)
-                    .map(<[u32]>::to_vec)
-                    .collect()
-            }),
-            context_lens_host: if payload.is_prefill {
+            block_tables_host: ((payload.is_prefill || host_pages)
+                && payload.block_tables_cols > 0)
+                .then(|| {
+                    payload
+                        .block_tables_flat
+                        .chunks_exact(payload.block_tables_cols)
+                        .map(<[u32]>::to_vec)
+                        .collect()
+                }),
+            context_lens_host: if payload.is_prefill || host_pages {
                 payload.context_lens.clone()
             } else {
                 None
@@ -337,7 +340,11 @@ impl LLMEngine {
             let (pipeline, _) = guard.get_pipeline(0).unwrap();
             let device = pipeline.device().clone();
 
-            let mut prepared = Self::rebuild_inputs_from_payload(payload, &device)?;
+            let mut prepared = Self::rebuild_inputs_from_payload(
+                payload,
+                &device,
+                guard.config.needs_host_pages(),
+            )?;
 
             prepared.metadata.mamba_slot_mapping = guard.prepare_mamba_slot_mapping(
                 &payload.sequence_ids,
@@ -406,7 +413,8 @@ impl LLMEngine {
         let (pipeline, _) = guard.get_pipeline(0).unwrap();
         let device = pipeline.device().clone();
 
-        let mut prepared = Self::rebuild_inputs_from_payload(payload, &device)?;
+        let mut prepared =
+            Self::rebuild_inputs_from_payload(payload, &device, guard.config.needs_host_pages())?;
 
         prepared.metadata.mamba_slot_mapping = guard.prepare_mamba_slot_mapping(
             &payload.sequence_ids,
@@ -786,7 +794,7 @@ impl LLMEngine {
                     params.head_dim,
                     params.page_size,
                     params.out_dtype,
-                    None,
+                    params.prefill_window(&kv_len_arr_host),
                     Some(params.kv_dtype),
                     false,
                 )?);

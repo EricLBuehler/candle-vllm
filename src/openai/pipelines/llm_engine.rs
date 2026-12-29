@@ -728,6 +728,18 @@ impl LLMEngine {
         prefill_chunk_size: Option<usize>,
         disable_cuda_graph: bool,
     ) -> Result<Arc<RwLock<Self>>> {
+        for (pipeline, _) in pipelines.values() {
+            match &pipeline.model {
+                super::pipeline::LLMModel::DeepSeekV4(model) => {
+                    model.allocate_pages(cache_config.num_gpu_blocks.unwrap_or(0))?
+                }
+                #[cfg(all(feature = "cuda", feature = "graph"))]
+                super::pipeline::LLMModel::HyV4Flash(model) if disable_cuda_graph => {
+                    model.disable_graph()
+                }
+                _ => {}
+            }
+        }
         let devices: Vec<_> = pipelines
             .values()
             .map(|(pipeline, _)| pipeline.device())
@@ -1307,7 +1319,7 @@ impl LLMEngine {
 
     #[cfg(feature = "flashinfer")]
     fn flashinfer_kv_params_for_rank(&self, rank: usize) -> Result<Option<FlashInferKvParams>> {
-        if attention_rs::get_turboquant_mode().is_some() {
+        if self.config.needs_host_pages() || attention_rs::get_turboquant_mode().is_some() {
             return Ok(None);
         }
         let (_, cache_engine) = self
@@ -1322,6 +1334,7 @@ impl LLMEngine {
         let (_, page_size, num_kv_heads, head_dim) = k_cache.dims4()?;
         let is_mla = self.config.is_mla();
         Ok(Some(FlashInferKvParams {
+            sliding_window: self.config.sliding_window,
             kv_dtype: k_cache.dtype(),
             out_dtype: self
                 .get_pipeline(rank)
@@ -1864,7 +1877,7 @@ impl LLMEngine {
                     params.head_dim,
                     params.page_size,
                     params.out_dtype,
-                    None,
+                    params.prefill_window(&kv_len_arr_host),
                     Some(params.kv_dtype),
                     false,
                 )?)
@@ -2836,6 +2849,11 @@ impl LLMEngine {
                                 log_tool_calls("Valid", &valid_calls);
                                 (None, Some(valid_calls))
                             }
+                        } else if matches!(
+                            pipeline.tool_model_type,
+                            crate::tools::stream_parser::ToolModelType::MuseGlimmer
+                        ) {
+                            (Some(raw_output), None)
                         } else {
                             let data = outputs
                                 .iter()
@@ -2907,7 +2925,7 @@ impl LLMEngine {
                 let cached_tokens = top_n
                     .first()
                     .and_then(|seq| self.get_num_cached_tokens_for_seq(seq.deref().get_id()))
-                    .unwrap_or_else(|| top_n.first().unwrap().deref().get_num_cached_tokens());
+                    .unwrap_or_else(|| top_n.first().unwrap().deref().prefix_hit_tokens());
                 let reasoning_tokens = top_n
                     .iter()
                     .map(|seq| self.reasoning_token_count_for_sequence(pipeline, group, seq))

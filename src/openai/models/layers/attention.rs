@@ -44,6 +44,7 @@ pub(in crate::openai::models) struct AttentionParts {
 }
 
 pub struct Attention {
+    output_gate: Option<TensorParallelColumnLinear>,
     qkv_proj: QkvProjection,
     o_proj: TensorParallelRowLinear,
     q_norm: Option<RmsNorm>,
@@ -676,6 +677,7 @@ impl Attention {
             sliding_window,
         } = parts;
         Ok(Self {
+            output_gate: None,
             qkv_proj,
             o_proj,
             q_norm,
@@ -774,6 +776,14 @@ impl Attention {
         Ok((q, k))
     }
 
+    pub(in crate::openai::models) fn with_output_gate(
+        mut self,
+        gate: TensorParallelColumnLinear,
+    ) -> Self {
+        self.output_gate = Some(gate);
+        self
+    }
+
     pub fn forward_ext(
         &self,
         xs: &Tensor,
@@ -850,7 +860,13 @@ impl Attention {
                 Some(gate.reshape((seq_len, local_q_dim))?),
             )
         } else {
-            (query_states, None)
+            (
+                query_states,
+                self.output_gate
+                    .as_ref()
+                    .map(|gate| gate.forward(xs))
+                    .transpose()?,
+            )
         };
 
         let q = query_states.reshape((seq_len, self.num_heads, self.head_dim))?;

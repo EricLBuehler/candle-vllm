@@ -676,9 +676,10 @@ impl Gemma4 {
             .and_then(|root| root.get("quantization_config").cloned())
             .and_then(|v| serde_json::from_value::<QuantConfig>(v).ok())
             .map(|mut qcfg| {
-                qcfg.normalize_compressed_tensors();
-                qcfg
-            });
+                qcfg.normalize_compressed_tensors()?;
+                Ok::<_, candle_core::Error>(qcfg)
+            })
+            .transpose()?;
 
         let moe_config = if config.text_config.enable_moe_block.unwrap_or(false)
             || config.text_config.num_experts.is_some()

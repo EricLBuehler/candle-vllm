@@ -81,11 +81,10 @@ candle-vllm --d 0,1 --m /home/data/Qwen3.5-35B-A3B-GGUF/ --ui-server
 
 ## 📈 Performance
 
-> Reference decode speeds by model, weight format, and GPU.
-
 | Model | Format | Size | Hardware | Decode speed |
 |---|---|---:|---|---:|
 | Ministral-3-3B (multimodal) | ISQ (BF16→Q4K) | 3B | A100 | **193.67 tok/s** |
+| Ministral-3-3B-Reasoning-2512 | ISQ (BF16→Q4K) | 3B | Hopper | **257.93 tok/s** |
 | Qwen3-VL-8B-Instruct (multimodal) | Q8_0 | 8B | A100 | **112.51 tok/s** |
 | Llama-3.1-8B | ISQ (BF16→Q4K) | 8B | A100 | **133.10 tok/s** |
 | DeepSeek-R1-0528-Qwen3-8B | Q4_K_M | 8B | A100 | **161.60 tok/s** |
@@ -94,14 +93,17 @@ candle-vllm --d 0,1 --m /home/data/Qwen3.5-35B-A3B-GGUF/ --ui-server
 | Qwen3-30B-A3B | NVFP4 | 30B MoE | RTX 5090 | **197.29 tok/s** |
 | Qwen3-30B-A3B | NVFP4 (software FP4) | 30B MoE | V100 | **72.86 tok/s** |
 | Qwen3-Next-80B | AWQ | 80B MoE | Hopper | **90 tok/s** |
-| Qwen3.5/3.6/3.8-27B | Q4_K_M / IQ4 (GGUF) | 27B dense | Not specified | **61.9 tok/s** |
-| Qwen3.5/3.6/3.8-27B | FP8 | 27B dense | Hopper | **52.2 tok/s** |
-| Qwen3.6-35B-A3B | FP8 | 35B MoE | Hopper | **120 tok/s** |
-| Qwen4-35B-A3B-FP8 | FP8 MoE + FP8 PLE (host RAM) | 35B (3B active) | Hopper | **86.49 tok/s** |
-| Qwen4-35B-A3B | Unsloth GGUF UD-Q4_K_XL | 35B (3B active) | Hopper | **86.25 tok/s** |
-| GLM4.7 Flash | NVFP4 (software FP4) | 30B MoE | Hopper | **79 tok/s** |
-| Gemma4-31B | ISQ (BF16→Q4K) | 31B dense | Hopper | **55 tok/s** |
+| Qwen3.8-27B | Q4_K_M (GGUF) | 27B dense | Hopper | **68.88 tok/s** |
+| Qwen3.8-27B | FP8 | 27B dense | Hopper | **52.37 tok/s** |
+| Qwen3.5-35B-A3B | GGUF Q3_K_M | 35B MoE | Hopper | **135.31 tok/s** |
+| Qwen3.6-35B-A3B | FP8 | 35B MoE | Hopper | **151.84 tok/s** |
+| Qwen4-35B-A3B-FP8 | FP8 MoE + FP8 PLE (host RAM) | 35B (3B active) | Hopper | **119.74 tok/s** |
+| Qwen4-35B-A3B | Unsloth GGUF UD-Q4_K_XL | 35B (3B active) | Hopper | **118.24 tok/s** |
+| Muse-Glimmer-1.5-30B | GGUF UD-IQ3_XXS | 30B dense | Hopper | **73.38 tok/s** |
+| GLM4.7 Flash | NVFP4 (software FP4) | 30B MoE | Hopper | **103.00 tok/s** |
+| Gemma-4-31B-it | ISQ (BF16→Q4K) | 31B dense | Hopper | **41.60 tok/s** |
 | Gemma4-26B-A4B | NVFP4 | 26B MoE | RTX 5090 | **137.23 tok/s** |
+| Gemma-4-26B-A4B-it | NVFP4 (software FP4) | 26B MoE | Hopper | **88.50 tok/s** |
 | MiniMax-M2.5 | NVFP4 (software FP4, TP=2) | 229B MoE | Hopper | **64.50 tok/s** |
 
 <details>
@@ -143,6 +145,9 @@ Chat demo on **Apple Silicon** (M4, 16GB unified memory, Q2K, QWen3-8B)
 - Support MXFP4/NVFP4 models
 - Support GPTQ/AWQ/Marlin models, including pack-quantized AWQ MoE
 - Support DeepSeek V3.2 and GLM-5.2 FP8 models
+- DeepSeek V4 Flash with sparse attention, MXFP4 experts and optional W2 quantization at load time
+- Muse Glimmer 1.5 text, images and streaming tool calls with mixed GGUF, BF16 or compressed-tensors FP8 Safetensors
+- Hy4.1 Flash text and images with sparse MLA and memory-mapped Engram tables
 
 ---
 
@@ -161,6 +166,12 @@ candle-vllm --d 0,1,2,3,4,5,6,7 --m zai-org/GLM-5.2-FP8 --ui-server
 
 # Unquantized Safetensors (multi-GPU)
 candle-vllm --d 0,1 --w /home/Qwen3-30B-A3B-Instruct-2507/
+
+# Hy4.1 Flash (BF16, multi-GPU)
+candle-vllm --m /data/Hy4.1-flash --d 0,1,2,3,4,5,6,7 --dtype bf16
+
+# Muse Glimmer (Safetensors with vision weights)
+candle-vllm --m /data/Muse-Glimmer-1.5-30B --d 0
 
 # ISQ on-the-fly quantization
 candle-vllm --m Qwen/Qwen3.6-27B --isq q4k
@@ -202,6 +213,9 @@ candle-vllm --m GadflyII/GLM-4.7-Flash-NVFP4 --ui-server
 
 # MXFP4
 candle-vllm --m nm-testing/Qwen3-30B-A3B-MXFP4A16 --ui-server
+
+# DeepSeek V4 Flash (two GPUs, MXFP4 routed experts quantized to W2 at load time)
+candle-vllm --m /data/DeepSeek-V4-Flash --d 0,1 --isq w2 --kv-fraction 0.15 --dtype bf16
 ```
 
 </details>
@@ -219,6 +233,9 @@ candle-vllm --f /home/data/Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf --ui-server
 # Local directory containing GGUF (auto-detected, mmproj loaded on demand)
 candle-vllm --m /home/data/Qwen3.5-35B-A3B-GGUF/ --ui-server
 
+# Muse Glimmer GGUF (for images, put the matching mmproj*.gguf in the same directory)
+candle-vllm --m /data/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf --d 0
+
 # From HuggingFace (exact file)
 candle-vllm --m unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF --f Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf --ui-server
 
@@ -234,6 +251,8 @@ candle-vllm --m Qwen/QwQ-32B-GGUF --f qwq-32b-q4_k_m.gguf --ui-server
 ```
 
 **Multi-shard GGUF:** Split GGUF files (e.g., `model-00001-of-00005.gguf`) are automatically discovered — both locally (from the same directory) and remotely (from the HuggingFace repo). When `--f` is a subfolder name (not ending in `.gguf`), all GGUF files in that remote subfolder are downloaded. Vision tower auxiliary files (`mmproj*.gguf`) are loaded on demand for multimodal models.
+
+Muse GGUF has two optional CUDA settings. `CANDLE_VLLM_GGUF_REPACK_IQ3_S=1` repacks IQ3_S weights losslessly at load time and uses more GPU memory. `CANDLE_VLLM_GGUF_FP8_PREFILL=1` uses FP8 during prefill and can change generated text.
 
 </details>
 
