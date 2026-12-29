@@ -97,7 +97,8 @@ candle-vllm --d 0,1 --m /home/data/Qwen3.5-35B-A3B-GGUF/ --ui-server
 | Qwen3.5/3.6/3.8-27B | Q4_K_M / IQ4 (GGUF) | 27B dense | Not specified | **61.9 tok/s** |
 | Qwen3.5/3.6/3.8-27B | FP8 | 27B dense | Hopper | **52.2 tok/s** |
 | Qwen3.6-35B-A3B | FP8 | 35B MoE | Hopper | **120 tok/s** |
-| Qwen4-35B-A3B-FP8 | FP8 MoE + FP8 PLE (host RAM) | 35B (3B active) | Not specified | **71.59 tok/s** |
+| Qwen4-35B-A3B-FP8 | FP8 MoE + FP8 PLE (host RAM) | 35B (3B active) | Hopper | **86.49 tok/s** |
+| Qwen4-35B-A3B | Unsloth GGUF UD-Q4_K_XL | 35B (3B active) | Hopper | **86.25 tok/s** |
 | GLM4.7 Flash | NVFP4 (software FP4) | 30B MoE | Hopper | **79 tok/s** |
 | Gemma4-31B | ISQ (BF16→Q4K) | 31B dense | Hopper | **55 tok/s** |
 | Gemma4-26B-A4B | NVFP4 | 26B MoE | RTX 5090 | **137.23 tok/s** |

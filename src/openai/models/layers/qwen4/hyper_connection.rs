@@ -1,8 +1,6 @@
 use crate::openai::distributed::{shard, Comm};
 use crate::openai::models::layers::VarBuilderX;
-use crate::openai::models::linear::LinearX as Linear;
 use candle_core::{DType, Result, Tensor};
-use candle_nn::Module;
 use std::rc::Rc;
 
 /// Qwen4 Gated Residual (Hyper-Connection) read/write transform.
@@ -11,9 +9,9 @@ pub struct Qwen4HyperConnection {
     hc_count: usize,
     hidden_size: usize,
     hc_norm_weight: Tensor,
-    input_mix_weight_down: Linear,
-    input_mix_weight_up: Linear,
-    block_inject_weight: Option<Linear>,
+    // Down projection followed by optional injection rows, as in GGUF.
+    packed_down: Tensor,
+    input_mix_weight_up: Tensor,
     rms_norm_eps: f64,
 }
 
@@ -47,50 +45,35 @@ impl Qwen4HyperConnection {
             rep,
             dtype,
         )?;
-        let input_mix_weight_down = Linear::new(
-            vb.get_with_hints_dtype(
-                (hc_lowrank, hc_hidden),
-                &format!("{prefix}.input_mix_weight_down.weight"),
+        let down = vb.get_with_hints_dtype(
+            (hc_lowrank, hc_hidden),
+            &format!("{prefix}.input_mix_weight_down.weight"),
+            rep,
+            dtype,
+        )?;
+        let input_mix_weight_up = vb.get_with_hints_dtype(
+            (hc_hidden, hc_lowrank),
+            &format!("{prefix}.input_mix_weight_up.weight"),
+            rep,
+            dtype,
+        )?;
+        let packed_down = if use_combine {
+            let inject = vb.get_with_hints_dtype(
+                (hc_count, hc_hidden),
+                &format!("{prefix}.block_inject_weight.weight"),
                 rep,
                 dtype,
-            )?,
-            None,
-            &None,
-            &None,
-        );
-        let input_mix_weight_up = Linear::new(
-            vb.get_with_hints_dtype(
-                (hc_hidden, hc_lowrank),
-                &format!("{prefix}.input_mix_weight_up.weight"),
-                rep,
-                dtype,
-            )?,
-            None,
-            &None,
-            &None,
-        );
-        let block_inject_weight = if use_combine {
-            Some(Linear::new(
-                vb.get_with_hints_dtype(
-                    (hc_count, hc_hidden),
-                    &format!("{prefix}.block_inject_weight.weight"),
-                    rep,
-                    dtype,
-                )?,
-                None,
-                &None,
-                &None,
-            ))
+            )?;
+            Tensor::cat(&[&down, &inject], 0)?
         } else {
-            None
+            down
         };
         Ok(Self::from_parts(
             hc_count,
             hidden_size,
             hc_norm_weight,
-            input_mix_weight_down,
+            packed_down,
             input_mix_weight_up,
-            block_inject_weight,
             rms_norm_eps,
         ))
     }
@@ -99,30 +82,41 @@ impl Qwen4HyperConnection {
         hc_count: usize,
         hidden_size: usize,
         hc_norm_weight: Tensor,
-        input_mix_weight_down: Linear,
-        input_mix_weight_up: Linear,
-        block_inject_weight: Option<Linear>,
+        packed_down: Tensor,
+        input_mix_weight_up: Tensor,
         rms_norm_eps: f64,
     ) -> Self {
         Self {
             hc_count,
             hidden_size,
             hc_norm_weight,
-            input_mix_weight_down,
+            packed_down,
             input_mix_weight_up,
-            block_inject_weight,
             rms_norm_eps,
         }
     }
 
     /// Read: collapse hc branches to block input.
     pub fn read(&self, hyper_input: &Tensor) -> Result<(Tensor, Qwen4HyperConnectionState)> {
-        // NOTE: the fused CUDA kernel (attention_rs::qwen4::hc_read) launches
-        // one block per token, so at decode batch=1 the two low-rank GEMVs
-        // (~13MB of weights) are pulled through a single SM — measured
-        // ~1.86ms/call vs ~0.1ms for the candle-op path below (cuBLAS uses
-        // the whole GPU). Use the candle path until the kernel is
-        // restructured with multi-block GEMV parallelism.
+        #[cfg(feature = "cuda")]
+        if hyper_input.device().is_cuda() && matches!(hyper_input.dtype(), DType::F16 | DType::BF16)
+        {
+            let (mixed, injection_weights) = attention_rs::qwen4::hc_read_grouped(
+                &hyper_input.contiguous()?,
+                &self.hc_norm_weight,
+                &self.packed_down,
+                &self.input_mix_weight_up,
+                self.hc_count,
+                self.rms_norm_eps as f32,
+            )?;
+            return Ok((
+                mixed,
+                Qwen4HyperConnectionState {
+                    hyper_input: hyper_input.clone(),
+                    injection_weights,
+                },
+            ));
+        }
         self.read_candle(hyper_input)
     }
 
@@ -143,14 +137,17 @@ impl Qwen4HyperConnection {
             .to_dtype(in_dtype)?
             .reshape((seq_len, hc, hidden))?;
         let flat = normed.flatten_from(1)?;
-        let mix_down = self.input_mix_weight_down.forward(&flat)?;
+        let rank = self.input_mix_weight_up.dim(1)?;
+        let down = self.packed_down.narrow(0, 0, rank)?;
+        let mix_down = flat.matmul(&down.t()?)?;
         let mix_down = candle_nn::ops::silu(&(mix_down / (hc as f64))?)?;
-        let mix_up = candle_nn::ops::sigmoid(&self.input_mix_weight_up.forward(&mix_down)?)?;
+        let mix_up = candle_nn::ops::sigmoid(&mix_down.matmul(&self.input_mix_weight_up.t()?)?)?;
         let mix_up = mix_up.reshape((seq_len, hc, hidden))?;
         let mixed = (mix_up * &normed)?.mean_keepdim(1)?.squeeze(1)?;
         // Reference: injection = 2 * sigmoid(W_inject @ normed / hc)
-        let injection_weights = if let Some(w) = &self.block_inject_weight {
-            let inj = candle_nn::ops::sigmoid(&(w.forward(&flat)? / (hc as f64))?)?;
+        let injection_weights = if self.packed_down.dim(0)? > rank {
+            let w = self.packed_down.narrow(0, rank, hc)?;
+            let inj = candle_nn::ops::sigmoid(&(flat.matmul(&w.t()?)? / (hc as f64))?)?;
             Some((inj * 2.0)?)
         } else {
             None
@@ -189,5 +186,65 @@ impl Qwen4HyperConnection {
         let block = block_out.reshape((seq_len, 1, hidden))?;
         let injection = block.broadcast_mul(&inject)?.flatten_from(1)?;
         state.hyper_input.clone() + injection
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::Device;
+
+    fn check_packed_read(device: &Device, dtype: DType, tolerance: f32) -> Result<()> {
+        // Two unit-RMS branches. The down logit is 1 and the optional
+        // injection logits are 1 and -1 after scaling by the branch count.
+        let x = Tensor::new(&[[1f32, 1., -1., -1.]], device)?.to_dtype(dtype)?;
+        let packed = Tensor::new(
+            &[[2f32, 0., 0., 0.], [2., 0., 0., 0.], [0., 0., 0., 2.]],
+            device,
+        )?
+        .to_dtype(dtype)?;
+        let up = Tensor::new(&[[1f32], [1.], [0.], [0.]], device)?.to_dtype(dtype)?;
+        let sigmoid = |x: f32| 1. / (1. + (-x).exp());
+        let expected = (sigmoid(sigmoid(1.)) - 0.5) / 2.;
+        for rows in [1, 3] {
+            let layer = Qwen4HyperConnection::from_parts(
+                2,
+                2,
+                Tensor::zeros(4, dtype, device)?,
+                packed.narrow(0, 0, rows)?,
+                up.clone(),
+                1e-6,
+            );
+            let (mixed, state) = layer.read(&x)?;
+            assert_eq!(mixed.dims(), &[1, 2]);
+            for value in mixed
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?
+            {
+                assert!((value - expected).abs() < tolerance);
+            }
+            assert_eq!(state.injection_weights.is_some(), rows == 3);
+            if let Some(inject) = state.injection_weights {
+                let gates = inject.to_dtype(DType::F32)?.to_vec2::<f32>()?;
+                assert!((gates[0][0] - 2. * sigmoid(1.)).abs() < tolerance);
+                assert!((gates[0][1] - 2. * sigmoid(-1.)).abs() < tolerance);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packed_read_with_and_without_injection() -> Result<()> {
+        check_packed_read(&Device::Cpu, DType::F32, 1e-5)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires a CUDA GPU with BF16 support"]
+    fn grouped_cuda_read_with_and_without_injection() -> Result<()> {
+        let device = Device::new_cuda(0)?;
+        check_packed_read(&device, DType::BF16, 0.005)?;
+        check_packed_read(&device, DType::F16, 0.001)
     }
 }

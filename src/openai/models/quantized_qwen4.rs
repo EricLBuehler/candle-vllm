@@ -290,25 +290,16 @@ impl Loader<'_> {
             )?
             .dequantize(vb.device())?
             .to_dtype(dtype)?;
-        let linear = |w| LinearX::new(w, None, &None, &None);
-        let block_inject_weight = if inject {
-            Some(linear(packed.narrow(0, rank, hc_count)?))
-        } else {
-            None
-        };
-        let down = linear(packed.narrow(0, 0, rank)?);
-        let up = linear(
-            vb.get((width, rank), &name("up"))?
-                .dequantize(vb.device())?
-                .to_dtype(dtype)?,
-        );
+        let up = vb
+            .get((width, rank), &name("up"))?
+            .dequantize(vb.device())?
+            .to_dtype(dtype)?;
         Ok(Qwen4HyperConnection::from_parts(
             hc_count,
             hidden_size,
             hc_norm_weight,
-            down,
+            packed,
             up,
-            block_inject_weight,
             config.rms_norm_eps,
         ))
     }

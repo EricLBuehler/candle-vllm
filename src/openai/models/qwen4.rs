@@ -1038,7 +1038,6 @@ impl Qwen4ForCausalLM {
         let mut kv_cache_idx = 0usize;
         let seq_slots = self.resolve_seq_slots(input_metadata, xs.dim(0)?)?;
         let mut mamba_cache = self.mamba_cache.write();
-        let shared_rotary: Arc<ScalingRotaryEmbedding> = self.rotary_emb.clone();
 
         for (i, layer) in self.layers.iter().enumerate() {
             let cache = if layer.is_qsa_attention() {
@@ -1062,7 +1061,7 @@ impl Qwen4ForCausalLM {
                 input_metadata,
                 &mut mamba_cache,
                 &seq_slots,
-                &shared_rotary,
+                &self.rotary_emb,
                 use_prepared_ple,
             )?;
 
