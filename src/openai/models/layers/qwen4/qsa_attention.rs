@@ -312,16 +312,48 @@ impl Qwen4QSAAttention {
         seq_slots: &Tensor,
         rotary_emb: &Arc<ScalingRotaryEmbedding>,
         key_cache: &Tensor,
-    ) -> Result<Tensor> {
-        if !input_metadata.is_prefill {
-            return self.prepare_decode_groups(
-                xs,
+    ) -> Result<Option<Tensor>> {
+        #[cfg(feature = "metal")]
+        if xs.device().is_metal() {
+            let cu =
+                if input_metadata.is_prefill {
+                    Some(input_metadata.cu_seqlens_q.as_ref().ok_or_else(|| {
+                        candle_core::Error::Msg("QSA missing packed offsets".into())
+                    })?)
+                } else {
+                    None
+                };
+            let table = input_metadata
+                .block_tables
+                .as_ref()
+                .ok_or_else(|| candle_core::Error::Msg("QSA missing page table".into()))?;
+            let max_context = input_metadata.max_context_len;
+            let (q, groups) =
+                self.prepare_index_qk(xs, positions, cu, seq_slots, rotary_emb, key_cache)?;
+            let side = self.side_cache(key_cache, groups.dtype())?;
+            return attention_rs::qwen4::qsa_paged_groups_metal(
+                &q,
+                &groups,
+                &side,
                 positions,
-                input_metadata,
-                seq_slots,
-                rotary_emb,
-                key_cache,
+                cu,
+                table,
+                self.compress_ratio,
+                self.indexer_budget,
+                max_context,
             );
+        }
+        if !input_metadata.is_prefill {
+            return self
+                .prepare_decode_groups(
+                    xs,
+                    positions,
+                    input_metadata,
+                    seq_slots,
+                    rotary_emb,
+                    key_cache,
+                )
+                .map(Some);
         }
         let (token_count, _) = xs.dims2()?;
         let device = xs.device();
@@ -400,12 +432,24 @@ impl Qwen4QSAAttention {
         let context_lens = input_metadata.context_lens_host.as_ref().ok_or_else(|| {
             candle_core::Error::Msg("Qwen4 QSA prefill requires context lengths".into())
         })?;
+        if context_lens.len() != sequence_ids.len() || query_lens.contains(&0) {
+            candle_core::bail!("Qwen4 QSA invalid prefill context or query lengths");
+        }
+        // All completed groups plus the incomplete tail are exactly the
+        // causal prefix. Keep the index cache current for later sparse chunks.
+        // Graph replay uses device positions, so this branch is prefill-only.
+        #[cfg(feature = "flashinfer")]
+        if input_metadata.flashinfer_metadata.is_some()
+            && !input_metadata.is_mtp_verify
+            && key_cache.dtype() == xs.dtype()
+            && matches!(xs.dtype(), DType::BF16 | DType::F16)
+            && fits_qsa_budget(context_lens, self.compress_ratio, self.indexer_budget)
+        {
+            return Ok(None);
+        }
         let mut selected_by_sequence = Vec::with_capacity(sequence_ids.len());
         let mut offset = 0usize;
         for (seq_index, &query_len) in query_lens.iter().enumerate() {
-            if query_len == 0 {
-                candle_core::bail!("Qwen4 QSA received a zero-length query sequence");
-            }
             let end = offset + query_len;
             let q_seq = q_normed.narrow(0, offset, query_len)?;
             let query_positions = positions.narrow(0, offset, query_len)?;
@@ -451,7 +495,7 @@ impl Qwen4QSAAttention {
                 }
             })
             .collect::<Result<Vec<_>>>()?;
-        Tensor::cat(&selected_by_sequence.iter().collect::<Vec<_>>(), 0)
+        Tensor::cat(&selected_by_sequence.iter().collect::<Vec<_>>(), 0).map(Some)
     }
 
     pub fn forward(
@@ -464,52 +508,10 @@ impl Qwen4QSAAttention {
         input_metadata: &InputMetadata,
         seq_slots: &Tensor,
     ) -> Result<Tensor> {
-        let (key_cache, value_cache) = cache.ok_or_else(|| {
+        let (key_cache, _) = cache.ok_or_else(|| {
             candle_core::Error::Msg("Qwen4 QSA requires paged K/V cache tensors".into())
         })?;
-        #[cfg(feature = "metal")]
-        if xs.device().is_metal() {
-            let cu =
-                if input_metadata.is_prefill {
-                    Some(input_metadata.cu_seqlens_q.as_ref().ok_or_else(|| {
-                        candle_core::Error::Msg("QSA missing packed offsets".into())
-                    })?)
-                } else {
-                    None
-                };
-            let table = input_metadata
-                .block_tables
-                .as_ref()
-                .ok_or_else(|| candle_core::Error::Msg("QSA missing page table".into()))?;
-            let max_context = input_metadata.max_context_len;
-            let (q, groups) =
-                self.prepare_index_qk(xs, positions, cu, seq_slots, rotary_emb, key_cache)?;
-            let side = self.side_cache(key_cache, groups.dtype())?;
-            return match attention_rs::qwen4::qsa_paged_groups_metal(
-                &q,
-                &groups,
-                &side,
-                positions,
-                cu,
-                table,
-                self.compress_ratio,
-                self.indexer_budget,
-                max_context,
-            )? {
-                Some(selected) => self.attention.forward_qsa_sparse(
-                    xs,
-                    positions,
-                    cache,
-                    input_metadata,
-                    &selected,
-                    self.compress_ratio,
-                ),
-                None => self
-                    .attention
-                    .forward(xs, None, positions, cache, input_metadata),
-            };
-        }
-        let selected_groups = self.prepare_selected_groups(
+        let selected = self.prepare_selected_groups(
             xs,
             positions,
             input_metadata,
@@ -517,17 +519,35 @@ impl Qwen4QSAAttention {
             rotary_emb,
             key_cache,
         )?;
-        self.attention.forward_qsa_sparse(
-            xs,
-            positions,
-            Some((key_cache, value_cache)),
-            input_metadata,
-            &selected_groups,
-            self.compress_ratio,
-        )
+        match selected {
+            Some(groups) => self.attention.forward_qsa_sparse(
+                xs,
+                positions,
+                cache,
+                input_metadata,
+                &groups,
+                self.compress_ratio,
+            ),
+            None => self
+                .attention
+                .forward(xs, None, positions, cache, input_metadata),
+        }
     }
 
     pub fn indexer_eps(&self) -> f32 {
         self.indexer_eps
     }
+}
+
+#[cfg(any(feature = "flashinfer", test))]
+fn fits_qsa_budget(context_lens: &[u32], ratio: usize, budget: usize) -> bool {
+    context_lens
+        .iter()
+        .all(|&n| n as usize / ratio <= budget / ratio)
+}
+
+#[test]
+fn qsa_dense_prefill_requires_every_completed_group_to_fit() {
+    assert!(fits_qsa_budget(&[1, 2048, 2051], 4, 2048));
+    assert!(!fits_qsa_budget(&[2048, 2052], 4, 2048));
 }

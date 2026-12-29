@@ -11,6 +11,8 @@ pub const PLACEHOLDER: &str = "<|CANDLE-VLLM-PLACEHOLDER|>";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MultiModalModelType {
+    HyV4Flash,
+    MuseGlimmer,
     Mistral3VL,
     Gemma3,
     Qwen3VL,
@@ -136,6 +138,13 @@ pub fn compute_tokens_per_image(
         return Vec::new();
     }
     match cfg.model_type {
+        MultiModalModelType::HyV4Flash => {
+            let stride = cfg.patch_size * cfg.spatial_merge_size;
+            image_sizes
+                .iter()
+                .map(|&(h, w)| (h / stride) * (w / stride + 1))
+                .collect()
+        }
         MultiModalModelType::Gemma3 => {
             if let Some(tokens) = cfg.mm_tokens_per_image {
                 return vec![tokens; image_sizes.len()];
@@ -162,7 +171,7 @@ pub fn compute_tokens_per_image(
                 })
                 .collect()
         }
-        MultiModalModelType::Mistral3VL => {
+        MultiModalModelType::MuseGlimmer | MultiModalModelType::Mistral3VL => {
             let denom = cfg.patch_size * cfg.spatial_merge_size;
             if denom == 0 {
                 return vec![0; image_sizes.len()];
@@ -439,6 +448,16 @@ impl ImageProcessTrait for ImageProcessor {
         prompt: &mut String,
         images: &[DynamicImage],
     ) -> Result<(Tensor, Vec<(usize, usize)>)> {
+        if self.cfg.model_type == MultiModalModelType::HyV4Flash {
+            return crate::openai::models::hy_v4_flash::vision::process_images(
+                &self.cfg, prompt, images,
+            );
+        }
+        if self.cfg.model_type == MultiModalModelType::MuseGlimmer {
+            return crate::openai::models::muse_glimmer::vision::process_images(
+                &self.cfg, prompt, images,
+            );
+        }
         let (pixel_values, image_sizes_all) = self.preprocess(images)?;
         let mut image_sizes_iter = image_sizes_all.clone().into_iter();
         let mut replace_strings = Vec::new();
@@ -697,6 +716,12 @@ pub fn get_image_config(config: &Config) -> Result<Option<ImageProcessConfig>> {
     };
 
     match arch.as_str() {
+        "MuseGlimmerForConditionalGeneration" | "MuseGlimmerForCausalLM" | "muse-glimmer" => {
+            crate::openai::models::muse_glimmer::vision::image_config(config)
+        }
+        "HYV4FlashForConditionalGeneration" | "HYV4FlashForCausalLM" | "hy_v4_flash" => {
+            crate::openai::models::hy_v4_flash::vision::image_config(config)
+        }
         "Mistral3ForConditionalGeneration" => {
             let cfg: Mistral3VLMetaConfig =
                 serde_json::from_str(extra).map_err(candle_core::Error::wrap)?;

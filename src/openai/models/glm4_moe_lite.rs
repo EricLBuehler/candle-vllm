@@ -324,7 +324,7 @@ impl GLM4MoeLiteForCausalLM {
         }
 
         if let Some(ref mut qcfg) = config.quantization_config {
-            qcfg.normalize_compressed_tensors();
+            qcfg.normalize_compressed_tensors()?;
         }
 
         config.apply_rope_overrides();

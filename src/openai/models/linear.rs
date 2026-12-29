@@ -67,6 +67,17 @@ pub fn linear_is_prefill() -> bool {
     LINEAR_IS_PREFILL.with(|flag| flag.get())
 }
 
+#[cfg(feature = "cuda")]
+fn gguf_fp8_prefill() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        matches!(
+            std::env::var("CANDLE_VLLM_GGUF_FP8_PREFILL").as_deref(),
+            Ok("1" | "true")
+        )
+    });
+    *ENABLED
+}
+
 /// Forward a GGUF projection, using the native IQ GEMM path when available.
 ///
 /// Several quantized model implementations store their GGUF projections as
@@ -77,6 +88,19 @@ pub fn qmatmul_forward(linear: &QMatMul, x: &Tensor) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     if let QMatMul::QTensor(weight) = linear {
         let logical_rows = x.elem_count() / x.dim(candle_core::D::Minus1)?;
+        if x.device().is_cuda()
+            && logical_rows > 32
+            && linear_is_prefill()
+            && attention_rs::gguf_linear::has_gguf_prefill(weight.dtype())
+        {
+            let x = x.to_dtype(DType::F32)?;
+            if gguf_fp8_prefill() {
+                if let Some(out) = attention_rs::gguf_linear::try_gguf_fp8_prefill(&x, weight)? {
+                    return Ok(out);
+                }
+            }
+            return attention_rs::gguf_linear::gguf_prefill(&x, weight);
+        }
         if is_native_gguf_dtype(weight.dtype()) && logical_rows <= 32 {
             let x = if x.dtype() == DType::F32 {
                 x.clone()
@@ -1031,13 +1055,7 @@ impl LnFp8 {
         shard: Shard,
         quant_cfg: &QuantConfig,
     ) -> Result<Self> {
-        let block_size = quant_cfg
-            .weight_block_size
-            .clone()
-            .unwrap_or(vec![128, 128]);
-        if block_size.len() != 2 {
-            candle_core::bail!("LnFp8: weight_block_size must have 2 elements");
-        }
+        let block_size = quant_cfg.fp8_block_size(in_dim)?;
 
         let weight = load_fp8_weight(&vb, (out_dim, in_dim), shard)?;
 
@@ -1080,7 +1098,7 @@ impl LnFp8 {
         let weight_scale_cutlass = if sm_version >= 100 {
             Some(weight_scale.t()?)
         } else if sm_version >= 90 {
-            Some(weight_scale.t()?.contiguous()?)
+            Some(weight_scale.t()?.force_contiguous()?)
         } else {
             None
         };
@@ -1234,13 +1252,7 @@ fn load_ln_fp8_with_hints(
         )
     }
 
-    let mut block_size = quant_cfg
-        .weight_block_size
-        .clone()
-        .unwrap_or(vec![128, 128]);
-    if block_size.len() != 2 {
-        candle_core::bail!("LnFp8: weight_block_size must have 2 elements");
-    }
+    let mut block_size = quant_cfg.fp8_block_size(in_dim)?;
 
     let by = block_size[0];
     let bx = block_size[1];
@@ -1249,6 +1261,33 @@ fn load_ln_fp8_with_hints(
 
     let weight = load_fp8_weight(&vb, (out_dim, in_dim), shard)?;
     let weight = normalize_sharded_2d(weight, shard, out_dim, in_dim, "weight")?;
+    if quant_cfg.scale_fmt.as_deref() == Some("ue8m0") {
+        let scales =
+            vb.get_with_hints_dtype((scale_dim0, scale_dim1), "scale", shard, DType::F8E8M0)?;
+        let weight_scale = normalize_sharded_2d(scales, shard, scale_dim0, scale_dim1, "scale")?;
+        let bias = if load_bias {
+            Some(vb.get_with_hints(
+                out_dim,
+                "bias",
+                if shard.dim == 0 {
+                    shard
+                } else {
+                    Shard::default()
+                },
+            )?)
+        } else {
+            None
+        };
+        return Ok(LnFp8 {
+            weight,
+            weight_scale,
+            weight_scale_cutlass: None,
+            input_scale: None,
+            bias,
+            weight_block_size: block_size,
+            sm_version: 0,
+        });
+    }
     // compressed-tensors channel-wise FP8 stores one scale per output row,
     // [out_dim, 1], rather than a block-scale matrix.  A row-parallel
     // projection must not shard that singleton input dimension.
@@ -1327,7 +1366,7 @@ fn load_ln_fp8_with_hints(
     let weight_scale_cutlass = if sm_version >= 100 {
         Some(weight_scale.t()?)
     } else if sm_version >= 90 {
-        Some(weight_scale.t()?.contiguous()?)
+        Some(weight_scale.t()?.force_contiguous()?)
     } else {
         None
     };
@@ -1365,6 +1404,25 @@ impl Module for LnFp8 {
 
         let x_2d = x.reshape((b_sz * seq_len, in_dim))?;
 
+        #[cfg(feature = "cuda")]
+        if self.weight_scale.dtype() == DType::F8E8M0 {
+            let out = attention_rs::fp8_linear::fp8_matmul_ue8m0(
+                &x_2d,
+                &self.weight,
+                &self.weight_scale,
+                &self.weight_block_size,
+            )?;
+            let out = if x.rank() == 3 {
+                out.reshape((b_sz, seq_len, ()))?
+            } else {
+                out
+            };
+            return if let Some(b) = &self.bias {
+                out.broadcast_add(b)
+            } else {
+                Ok(out)
+            };
+        }
         let out = attention_rs::fp8_linear::fp8_matmul_with_input_scale(
             &x_2d,
             &self.weight,
@@ -1391,6 +1449,8 @@ impl Module for LnFp8 {
 
 #[derive(Debug, Clone)]
 pub enum LinearX {
+    #[cfg(feature = "cuda")]
+    Iq3Tiles(attention_rs::gguf_linear::Iq3Tiles),
     Linear(Linear),
     QLinear(QLinear),
     LnFp8(LnFp8),
@@ -1401,6 +1461,8 @@ pub enum LinearX {
 impl Module for LinearX {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         match self {
+            #[cfg(feature = "cuda")]
+            LinearX::Iq3Tiles(tiles) => tiles.forward(x, linear_is_prefill(), gguf_fp8_prefill()),
             LinearX::Linear(ln) => ln.forward(x),
             LinearX::QLinear(ln) => ln.forward(x),
             LinearX::LnFp8(ln) => ln.forward(x),
@@ -1411,6 +1473,22 @@ impl Module for LinearX {
 }
 
 impl LinearX {
+    pub(crate) fn from_gguf(weight: Arc<QTensor>, dtype: DType) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        if weight.dtype() == candle_core::quantized::GgmlDType::IQ3_S
+            && weight.device().is_cuda()
+            && matches!(
+                std::env::var("CANDLE_VLLM_GGUF_REPACK_IQ3_S").as_deref(),
+                Ok("1" | "true")
+            )
+        {
+            return Ok(Self::Iq3Tiles(attention_rs::gguf_linear::Iq3Tiles::new(
+                &weight,
+            )?));
+        }
+        Ok(Self::QLinear(QLinear::from_arc_qtensor(weight, dtype)))
+    }
+
     pub fn as_nvfp4(&self) -> Option<&LnNvfp4> {
         match self {
             Self::LnNvfp4(ln) => Some(ln),
@@ -1458,6 +1536,8 @@ impl LinearX {
             LinearX::QLinear(ln) => ln.offload(),
             LinearX::LnFp8(_) => Ok(()),
             LinearX::LnMxfp4(_) => Ok(()),
+            #[cfg(feature = "cuda")]
+            LinearX::Iq3Tiles(_) => Ok(()),
             LinearX::LnNvfp4(_) => Ok(()),
         }
     }
@@ -1469,6 +1549,8 @@ impl LinearX {
             LinearX::QLinear(ln) => ln.reload(),
             LinearX::LnFp8(_) => Ok(()),
             LinearX::LnMxfp4(_) => Ok(()),
+            #[cfg(feature = "cuda")]
+            LinearX::Iq3Tiles(_) => Ok(()),
             LinearX::LnNvfp4(_) => Ok(()),
         }
     }

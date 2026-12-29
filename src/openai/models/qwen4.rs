@@ -417,11 +417,7 @@ impl Qwen4DecoderLayer {
         let (mlp_input, mlp_hc_state) = self.mlp_hyper_connection.read(&xs)?;
 
         let shared_output = match (&self.shared_gate, &self.shared_expert) {
-            (Some(shared_gate), Some(shared_expert)) => {
-                let gate = candle_nn::ops::sigmoid(&shared_gate.forward(&mlp_input)?)?;
-                let shared_output = shared_expert.forward(&mlp_input)?;
-                Some(gate.broadcast_mul(&shared_output)?)
-            }
+            (Some(gate), Some(expert)) => Some(expert.forward_gated(&mlp_input, gate)?),
             _ => None,
         };
 

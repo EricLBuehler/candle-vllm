@@ -70,7 +70,7 @@ impl Qwen3VLForConditionalGeneration {
                 .map_err(candle_core::Error::wrap)?;
         mm_cfg.text_config = cfg.clone();
         if let Some(mut qcfg) = mm_cfg.quantization_config.clone() {
-            qcfg.normalize_compressed_tensors();
+            qcfg.normalize_compressed_tensors()?;
             mm_cfg.text_config.quantization_config = Some(qcfg);
         }
 

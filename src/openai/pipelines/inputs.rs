@@ -236,14 +236,16 @@ impl LLMEngine {
 
         let len = context_lens.len();
         // The QSA prefill selector gathers compressed groups by physical page ID.
-        let qsa = self.config.architectures.as_ref().is_some_and(|archs| {
-            archs
-                .iter()
-                .any(|arch| crate::openai::models::qwen4::is_qwen4_arch_name(arch))
-        });
-        let context_lens_host = qsa.then(|| context_lens.clone());
+        let host_pages = self.config.needs_host_pages()
+            || self.config.architectures.as_ref().is_some_and(|archs| {
+                archs
+                    .iter()
+                    .any(|arch| crate::openai::models::qwen4::is_qwen4_arch_name(arch))
+            });
+        let context_lens_host = host_pages.then(|| context_lens.clone());
         let context_lens = Some(Tensor::from_vec(context_lens, len, device)?);
-        let (block_tables, block_tables_host) = self.prepare_prefill_tables(groups, device, qsa)?;
+        let (block_tables, block_tables_host) =
+            self.prepare_prefill_tables(groups, device, host_pages)?;
         let block_tables = Some(block_tables);
         let cu_seqlens_q_vec = cu_seqlens_q.clone();
         let cu_seqlens_q = Tensor::from_vec(cu_seqlens_q, (q_len,), device)?;
@@ -343,7 +345,7 @@ impl LLMEngine {
                     params.head_dim,
                     params.page_size,
                     params.out_dtype,
-                    None,
+                    params.prefill_window(&kv_len_arr_host),
                     Some(params.kv_dtype),
                     false,
                 )?);
@@ -454,6 +456,8 @@ impl LLMEngine {
         let slot_mapping = Tensor::from_vec(slot_mapping, (length,), device)?;
 
         let max_context_len = *context_lens.iter().max().unwrap();
+        let block_tables_host = self.config.needs_host_pages().then(|| block_tables.clone());
+        let context_lens_host = self.config.needs_host_pages().then(|| context_lens.clone());
         let context_lens = Tensor::from_vec(context_lens, (length,), device)?;
 
         let max_block_table_len = block_tables.iter().map(|x| x.len()).max().unwrap();
@@ -564,8 +568,8 @@ impl LLMEngine {
             mamba_slot_mapping,
             slot_mapping,
             block_tables: Some(block_tables),
-            block_tables_host: None,
-            context_lens_host: None,
+            block_tables_host,
+            context_lens_host,
             context_lens: Some(context_lens),
             cu_seqlens_q: None,
             cu_seqlens_k: None,

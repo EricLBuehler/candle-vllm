@@ -27,7 +27,8 @@ pub struct SequenceData {
     output_token_ids: Vec<Logprobs>,
     cumulative_logprob: f32,
     status: SequenceStatus,
-    num_cached_tokens: usize, //used for chunked prefill and context cache
+    num_cached_tokens: usize, // prefill cursor, including chunks computed by this request
+    prefix_hit_tokens: usize, // tokens reused from an earlier request
     pub active_reasoning_end: Option<String>,
     pub stream_tool_parser: Option<StreamToolParser>,
     pub pending_tool_calls: Vec<ToolCall>,
@@ -49,6 +50,7 @@ impl SequenceData {
             cumulative_logprob: 0.,
             status: SequenceStatus::Waiting,
             num_cached_tokens: 0,
+            prefix_hit_tokens: 0,
             active_reasoning_end: None,
             stream_tool_parser: None,
             pending_tool_calls: Vec::new(),
@@ -217,6 +219,16 @@ impl _Sequence {
 
     pub fn get_num_cached_tokens(&self) -> usize {
         self.deref().num_cached_tokens
+    }
+
+    pub fn prefix_hit_tokens(&self) -> usize {
+        self.deref().prefix_hit_tokens
+    }
+
+    pub fn set_prefix_hit_tokens(&mut self, tokens: usize) {
+        let mut seq = self.deref_mut();
+        seq.prefix_hit_tokens = tokens;
+        seq.num_cached_tokens = tokens;
     }
 
     pub fn set_num_cached_tokens(&mut self, num_cached_tokens: usize) {
@@ -494,6 +506,18 @@ mod tests {
         });
         assert_eq!(seq.penalty_context(2), [4, 5]);
         assert!(seq.penalty_context(0).is_empty());
+    }
+
+    #[test]
+    fn chunks_do_not_count_as_prefix_hits() {
+        let mut seq = test_sequence(20_000);
+        seq.set_prefix_hit_tokens(512);
+        assert_eq!(seq.get_num_cached_tokens(), 512);
+        seq.set_num_cached_tokens(8704);
+        assert_eq!(seq.prefix_hit_tokens(), 512);
+        seq.set_prefix_hit_tokens(0);
+        assert_eq!(seq.prefix_hit_tokens(), 0);
+        assert_eq!(seq.get_num_cached_tokens(), 0);
     }
 
     #[test]

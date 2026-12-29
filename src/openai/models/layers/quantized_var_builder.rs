@@ -32,7 +32,21 @@ impl VarBuilder {
 
         for (shard_idx, path) in paths.iter().enumerate() {
             let mut file = File::open(path)?;
-            let content = candle_core::quantized::gguf_file::Content::read(&mut file)?;
+            let mut content = candle_core::quantized::gguf_file::Content::read(&mut file)?;
+            // Some Glimmer exporters pad GGML vectors and matrices to four
+            // dimensions. Candle reverses GGML dimensions on read, so strip
+            // the resulting leading unit dimensions.
+            if matches!(content.metadata.get("general.architecture"),
+                Some(candle_core::quantized::gguf_file::Value::String(arch)) if arch == "muse-glimmer")
+            {
+                for info in content.tensor_infos.values_mut() {
+                    let mut dims = info.shape.dims();
+                    while dims.len() > 1 && dims[0] == 1 {
+                        dims = &dims[1..];
+                    }
+                    info.shape = Shape::from(dims.to_vec());
+                }
+            }
             for name in content.tensor_infos.keys() {
                 tensor_to_shard.insert(name.clone(), shard_idx);
             }

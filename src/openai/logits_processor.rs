@@ -90,6 +90,10 @@ impl LogitsProcessor {
     }
 
     fn sample_argmax(&self, logits: &Tensor) -> Result<Vec<u32>> {
+        #[cfg(feature = "cuda")]
+        if logits.device().is_cuda() {
+            return attention_rs::sampler::greedy_argmax(logits);
+        }
         let next_tokens = logits.argmax(D::Minus1)?.to_vec1::<u32>()?;
         Ok(next_tokens)
     }

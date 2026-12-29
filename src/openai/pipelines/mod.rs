@@ -7,6 +7,7 @@ use std::{env, fs};
 /// The LLMEngine is effectively a wrapper around a ModulePipeline. It contains a Scheduler and a CacheEngine
 /// which are used to scheduler and manage the cache during generation requests, respectively.
 pub mod llm_engine;
+mod muse_chat;
 pub mod pipeline;
 type TokenOrFinishReason = Either<Logprobs, String>;
 use crate::openai::pipelines::pipeline::DefaultPipeline;
@@ -36,52 +37,27 @@ fn _make_tensor_with_pad<D: WithDType>(
 #[macro_export]
 macro_rules! graph_model_wrapper {
     ($model:expr, $device:expr, $( $variant:ident ),+ $(,)?) => {
+        $crate::graph_model_wrapper!(@dispatch $model, $device, [HyV4Flash, MuseGlimmer, Qwen3VL, Gemma3VL, Mistral3VL], $( $variant ),+)
+    };
+    (@dispatch $model:expr, $device:expr, [$($vision:ident),+], $( $variant:ident ),+) => {
         match &$model {
-            LLMModel::Qwen3VL(m) => {
-                let model_arc = Arc::clone(&m);
-                let closure = move |input_ids: &Tensor,
-                                    positions: &Tensor,
-                                    kv_caches: Option<&Vec<(Tensor, Tensor)>>,
-                                    input_metadata: &InputMetadata| {
-                    let _prefill_guard =
-                        crate::openai::models::linear::set_linear_is_prefill(
-                            input_metadata.is_prefill,
-                        );
-                    model_arc.forward(input_ids, positions, kv_caches, input_metadata, None)
-                };
-                let boxed_closure: Box<ModelFn> = Box::new(closure);
-                CudaGraphWrapper::new(boxed_closure, $device.as_cuda_device()?.clone().into())
-            },
-            LLMModel::Gemma3VL(m) => {
-                let model_arc = Arc::clone(&m);
-                let closure = move |input_ids: &Tensor,
-                                    positions: &Tensor,
-                                    kv_caches: Option<&Vec<(Tensor, Tensor)>>,
-                                    input_metadata: &InputMetadata| {
-                    let _prefill_guard =
-                        crate::openai::models::linear::set_linear_is_prefill(
-                            input_metadata.is_prefill,
-                        );
-                    model_arc.forward(input_ids, positions, kv_caches, input_metadata, None)
-                };
-                let boxed_closure: Box<ModelFn> = Box::new(closure);
-                CudaGraphWrapper::new(boxed_closure, $device.as_cuda_device()?.clone().into())
-            },
-            LLMModel::Mistral3VL(m) => {
-                let model_arc = Arc::clone(&m);
-                let closure = move |input_ids: &Tensor,
-                                    positions: &Tensor,
-                                    kv_caches: Option<&Vec<(Tensor, Tensor)>>,
-                                    input_metadata: &InputMetadata| {
-                    let _prefill_guard =
-                        crate::openai::models::linear::set_linear_is_prefill(
-                            input_metadata.is_prefill,
-                        );
-                    model_arc.forward(input_ids, positions, kv_caches, input_metadata, None)
-                };
-                let boxed_closure: Box<ModelFn> = Box::new(closure);
-                CudaGraphWrapper::new(boxed_closure, $device.as_cuda_device()?.clone().into())
-            },
+            $(
+                LLMModel::$vision(m) => {
+                    let model_arc = Arc::clone(&m);
+                    let closure = move |input_ids: &Tensor,
+                                        positions: &Tensor,
+                                        kv_caches: Option<&Vec<(Tensor, Tensor)>>,
+                                        input_metadata: &InputMetadata| {
+                        let _prefill_guard =
+                            crate::openai::models::linear::set_linear_is_prefill(
+                                input_metadata.is_prefill,
+                            );
+                        model_arc.forward(input_ids, positions, kv_caches, input_metadata, None)
+                    };
+                    let boxed_closure: Box<ModelFn> = Box::new(closure);
+                    CudaGraphWrapper::new(boxed_closure, $device.as_cuda_device()?.clone().into())
+                },
+            )+
             // Qwen4 PLE must use its graph-safe prepared input buffers during
             // capture and replay. The regular forward path performs host-side
             // lookups that invalidate CUDA stream capture.
@@ -152,6 +128,7 @@ pub(crate) fn get_token(hf_token: Option<String>, hf_token_path: Option<String>)
 /// a self-referential lifetime.
 #[derive(Default)]
 pub struct StreamDecoder {
+    recipient: Option<muse_chat::RecipientDecoder>,
     ids: Vec<u32>,
     prefix: String,
     prefix_index: usize,
@@ -163,7 +140,7 @@ impl StreamDecoder {
         tokenizer: &tokenizers::Tokenizer,
         id: u32,
     ) -> candle_core::Result<Option<String>> {
-        tokenizers::tokenizer::step_decode_stream(
+        let text = tokenizers::tokenizer::step_decode_stream(
             tokenizer,
             id,
             false,
@@ -171,7 +148,11 @@ impl StreamDecoder {
             &mut self.prefix,
             &mut self.prefix_index,
         )
-        .map_err(candle_core::Error::wrap)
+        .map_err(candle_core::Error::wrap)?;
+        Ok(match (&mut self.recipient, text) {
+            (Some(recipient), Some(text)) => Some(recipient.push(&text)),
+            (_, text) => text,
+        })
     }
 }
 

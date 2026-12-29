@@ -1,5 +1,6 @@
 use std::fmt;
 pub mod deepseek;
+pub mod deepseek4;
 pub mod dflash;
 pub mod gemma;
 pub mod gemma3;
@@ -7,6 +8,7 @@ pub mod gemma3_vl;
 pub mod gemma4;
 pub mod glm4;
 pub mod glm4_moe_lite;
+pub mod hy_v4_flash;
 pub mod layers;
 pub mod linear;
 pub mod llama;
@@ -14,6 +16,7 @@ pub mod llama4;
 pub mod minimax;
 pub mod mistral;
 pub mod mistral3_vl;
+pub mod muse_glimmer;
 pub mod phi2;
 pub mod phi4;
 pub mod quantized_deepseek;
@@ -207,6 +210,7 @@ pub struct QuantConfig {
     pub desc_act: Option<bool>,
     pub checkpoint_format: Option<String>,
     pub weight_block_size: Option<Vec<usize>>,
+    pub scale_fmt: Option<String>,
     #[serde(default)]
     pub format: Option<String>,
     #[serde(default)]
@@ -228,8 +232,55 @@ pub struct QuantConfig {
     pub is_compressed_tensors: bool,
 }
 
+fn compressed_fp8_layout(
+    name: &str,
+    group: &serde_json::Value,
+) -> candle_core::Result<Option<[usize; 2]>> {
+    let weights = &group["weights"];
+    let fp8 = |q: &serde_json::Value| {
+        q["type"] == "float"
+            && q["num_bits"] == 8
+            && (q["symmetric"].is_null() || q["symmetric"] == true)
+    };
+    if (!group["format"].is_null() && group["format"] != "float-quantized")
+        || !fp8(weights)
+        || (!weights["dynamic"].is_null() && weights["dynamic"] != false)
+        || !group["output_activations"].is_null()
+    {
+        candle_core::bail!("Unsupported or mixed compressed-tensors FP8 scheme in group {name}");
+    }
+    let block = match weights["strategy"].as_str() {
+        Some("block") => {
+            let dims: [usize; 2] = serde_json::from_value(weights["block_structure"].clone())
+                .map_err(|_| {
+                    candle_core::Error::Msg(format!("Invalid FP8 block_structure in group {name}"))
+                })?;
+            if dims.iter().any(|&v| v == 0 || v > i32::MAX as usize) {
+                candle_core::bail!("Invalid FP8 block dimensions {dims:?} in group {name}");
+            }
+            Some(dims)
+        }
+        Some("channel") => None,
+        _ => candle_core::bail!(
+            "Unsupported FP8 weight strategy in group {name}: {}",
+            weights["strategy"]
+        ),
+    };
+    let input = &group["input_activations"];
+    if !input.is_null() {
+        let compatible = match block {
+            Some([_, width]) => input["strategy"] == "group" && input["group_size"] == width,
+            None => input["strategy"] == "token",
+        };
+        if !fp8(input) || input["dynamic"] != true || !compatible {
+            candle_core::bail!("Unsupported FP8 input activation scheme in group {name}");
+        }
+    }
+    Ok(block)
+}
+
 impl QuantConfig {
-    pub fn normalize_compressed_tensors(&mut self) {
+    pub fn normalize_compressed_tensors(&mut self) -> candle_core::Result<()> {
         if let Some(ignore_list) = self.ignore.take() {
             let mods = self.modules_to_not_convert.get_or_insert_with(Vec::new);
             for item in ignore_list {
@@ -253,7 +304,7 @@ impl QuantConfig {
                     if self.bits == 0 {
                         self.bits = 4;
                     }
-                    return;
+                    return Ok(());
                 }
             }
         }
@@ -276,11 +327,11 @@ impl QuantConfig {
                     if self.bits == 0 {
                         self.bits = 4;
                     }
-                    return;
+                    return Ok(());
                 }
                 if algo.eq_ignore_ascii_case("FP8") {
                     self.quant_method = "fp8".to_string();
-                    return;
+                    return Ok(());
                 }
                 if algo.eq_ignore_ascii_case("MIXED_PRECISION") {
                     if self.detect_nvfp4_from_config_groups()
@@ -292,7 +343,7 @@ impl QuantConfig {
                     } else if self.detect_fp8_from_quantized_layers() {
                         self.quant_method = "fp8".to_string();
                     }
-                    return;
+                    return Ok(());
                 }
             }
             if self.detect_nvfp4_from_config_groups() {
@@ -304,7 +355,7 @@ impl QuantConfig {
                 if self.bits == 0 {
                     self.bits = 4;
                 }
-                return;
+                return Ok(());
             }
             if self.detect_nvfp4_from_quantized_layers() {
                 self.quant_method = "nvfp4".to_string();
@@ -315,18 +366,61 @@ impl QuantConfig {
                 if self.bits == 0 {
                     self.bits = 4;
                 }
-                return;
+                return Ok(());
             }
             if self.detect_fp8_from_quantized_layers() {
                 self.quant_method = "fp8".to_string();
-                return;
+                return Ok(());
             }
         }
 
         if self.quant_method != "compressed-tensors" {
-            return;
+            return Ok(());
         }
 
+        // Check every group before selecting a global runtime format. A mixed
+        // checkpoint must not be classified from its first matching group.
+        let groups = self
+            .config_groups
+            .as_ref()
+            .and_then(serde_json::Value::as_object);
+        if self.format.as_deref() == Some("float-quantized")
+            || groups.is_some_and(|groups| {
+                groups.values().any(|g| {
+                    g["format"] == "float-quantized"
+                        || (g["weights"]["type"] == "float" && g["weights"]["num_bits"] == 8)
+                })
+            })
+        {
+            let groups = groups.filter(|g| !g.is_empty()).ok_or_else(|| {
+                candle_core::Error::Msg("Missing compressed-tensors FP8 config_groups".into())
+            })?;
+            let mut layout = None;
+            for (name, group) in groups {
+                let current = compressed_fp8_layout(name, group)?;
+                if layout.is_some_and(|previous| previous != current) {
+                    candle_core::bail!(
+                        "Incompatible compressed-tensors FP8 layouts in group {name}"
+                    );
+                }
+                layout = Some(current);
+            }
+            if self
+                .format
+                .as_deref()
+                .is_some_and(|f| f != "float-quantized" && f != "mixed-precision")
+            {
+                candle_core::bail!("Incompatible FP8 checkpoint format {:?}", self.format);
+            }
+            self.weight_block_size = layout.flatten().map(Vec::from);
+            self.quant_method = "fp8".into();
+            self.format = Some("float-quantized".into());
+            self.bits = 8;
+            self.sym = Some(true);
+            return Ok(());
+        }
+
+        // compressed-tensors: check format string for nvfp4 or mxfp4
         let format_str = self.format.as_deref().unwrap_or("");
 
         let is_nvfp4 = format_str.contains("nvfp4") || self.detect_nvfp4_from_config_groups();
@@ -340,7 +434,7 @@ impl QuantConfig {
             if self.bits == 0 {
                 self.bits = 4;
             }
-            return;
+            return Ok(());
         }
 
         let is_mxfp4 = format_str.contains("mxfp4") || self.detect_mxfp4_from_config_groups();
@@ -348,7 +442,7 @@ impl QuantConfig {
         if is_mxfp4 {
             self.quant_method = "mxfp4".to_string();
             self.extract_compressed_tensors_params();
-            return;
+            return Ok(());
         }
 
         // llm-compressor AWQ/GPTQ checkpoints use the generic
@@ -361,6 +455,16 @@ impl QuantConfig {
             if self.sym.is_none() {
                 self.sym = Some(true);
             }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fp8_block_size(&self, in_dim: usize) -> candle_core::Result<Vec<usize>> {
+        match self.weight_block_size.as_deref() {
+            Some([y, x]) if *y > 0 && *x > 0 => Ok(vec![*y, *x]),
+            None if self.format.as_deref() == Some("float-quantized") => Ok(vec![1, in_dim]),
+            None => Ok(vec![128, 128]),
+            _ => candle_core::bail!("FP8 weight_block_size must contain two positive dimensions"),
         }
     }
 
@@ -896,9 +1000,10 @@ impl Config {
                     .and_then(|root| root.get("quantization_config").cloned())
                     .and_then(|v| serde_json::from_value::<QuantConfig>(v).ok())
                     .map(|mut qcfg| {
-                        qcfg.normalize_compressed_tensors();
-                        qcfg
-                    });
+                        qcfg.normalize_compressed_tensors()?;
+                        Ok::<_, candle_core::Error>(qcfg)
+                    })
+                    .transpose()?;
                 let mut config: Config =
                     if let Ok(mm_cfg) = serde_json::from_slice::<MultiModalArchConfig>(&f) {
                         if mm_cfg.text_config.is_some() && mm_cfg.vision_config.is_some() {
@@ -1242,7 +1347,34 @@ impl Config {
         }
     }
 
+    pub fn is_deepseek_v4(&self) -> bool {
+        matches!(
+            self.architectures
+                .as_ref()
+                .and_then(|a| a.first())
+                .map(String::as_str),
+            Some("DeepseekV4ForCausalLM" | "DeepSeekV4ForCausalLM")
+        )
+    }
+    pub fn needs_host_pages(&self) -> bool {
+        self.is_hy_v4_flash() || self.is_deepseek_v4()
+    }
+    pub fn is_hy_v4_flash(&self) -> bool {
+        matches!(
+            self.architectures
+                .as_ref()
+                .and_then(|a| a.first())
+                .map(String::as_str),
+            Some("HYV4FlashForConditionalGeneration" | "HYV4FlashForCausalLM" | "hy_v4_flash")
+        )
+    }
+    pub fn per_layer_cache_config(&self) -> Option<Vec<(usize, usize)>> {
+        hy_v4_flash::cache_layout(self).or_else(|| self.gemma4_per_layer_cache_config())
+    }
     pub fn is_mla(&self) -> bool {
+        if self.is_hy_v4_flash() {
+            return false;
+        }
         if let Some(raw) = self.extra_config_json.as_ref() {
             if let Ok(root) = serde_json::from_str::<serde_json::Value>(raw) {
                 let cfg_root = root.get("text_config").unwrap_or(&root);
@@ -1537,5 +1669,104 @@ impl AttentionSelect {
                 .reshape((b_sz, seq_len, ()))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod compressed_fp8_tests {
+    use super::QuantConfig;
+    fn compressed_fp8(group: serde_json::Value) -> QuantConfig {
+        serde_json::from_value(serde_json::json!({
+            "quant_method":"compressed-tensors",
+            "config_groups":{"projection":group},
+            "ignore":["lm_head","re:.*vision.*"]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn compressed_fp8_block_preserves_geometry_and_exclusions() {
+        let mut cfg = compressed_fp8(serde_json::json!({
+            "format":"float-quantized", "targets":["Linear"],
+            "weights":{"num_bits":8, "type":"float", "strategy":"block",
+                "block_structure":[64,128], "symmetric":true, "dynamic":false},
+            "input_activations":{"type":"float","num_bits":8,"dynamic":true,
+                "strategy":"group","group_size":128}
+        }));
+        let groups = cfg.config_groups.clone();
+        cfg.normalize_compressed_tensors().unwrap();
+        assert_eq!(cfg.quant_method, "fp8");
+        assert_eq!(cfg.bits, 8);
+        assert_eq!(cfg.fp8_block_size(512).unwrap(), [64, 128]);
+        assert!(!cfg.is_compressed_tensors);
+        assert!(cfg.should_skip_module("model.vision_tower.layers.0.attn.q_proj"));
+        assert!(cfg.should_skip_module("lm_head"));
+        assert!(!cfg.should_skip_module("model.layers.0.self_attn.q_proj"));
+        assert_eq!(cfg.config_groups, groups);
+    }
+
+    #[test]
+    fn compressed_fp8_channel_width_follows_each_projection() {
+        let mut cfg = compressed_fp8(serde_json::json!({
+            "weights":{"num_bits":8,"type":"float","strategy":"channel","group_size":null},
+            "input_activations":{"type":"float","num_bits":8,"dynamic":true,"strategy":"token"}
+        }));
+        cfg.format = Some("float-quantized".into());
+        let groups = cfg.config_groups.as_mut().unwrap();
+        groups["another"] = groups["projection"].clone();
+        cfg.normalize_compressed_tensors().unwrap();
+        assert_eq!(cfg.quant_method, "fp8");
+        assert_eq!(cfg.fp8_block_size(256).unwrap(), [1, 256]);
+        assert_eq!(cfg.fp8_block_size(768).unwrap(), [1, 768]);
+    }
+
+    #[test]
+    fn compressed_fp8_rejects_ambiguous_or_unsupported_recipes() {
+        use serde_json::json;
+        let block = json!({"weights":{"num_bits":8,"type":"float","strategy":"block","block_structure":[128,128]}});
+        let mut mixed = compressed_fp8(block.clone());
+        for other in [
+            json!({"format":"pack-quantized","weights":{"type":"int","num_bits":4}}),
+            json!({"weights":{"type":"float","num_bits":8,"strategy":"channel"}}),
+            json!({"weights":{"type":"float","num_bits":8,"strategy":"block","block_structure":[64,128]}}),
+        ] {
+            mixed.config_groups.as_mut().unwrap()["other"] = other;
+            assert!(mixed.normalize_compressed_tensors().is_err());
+            assert_eq!(mixed.quant_method, "compressed-tensors");
+        }
+        for shape in [
+            json!(null),
+            json!([128]),
+            json!([128, 0]),
+            json!([-1, 128]),
+            json!([128, u32::MAX]),
+        ] {
+            let mut group = block.clone();
+            group["weights"]["block_structure"] = shape;
+            assert!(compressed_fp8(group)
+                .normalize_compressed_tensors()
+                .is_err());
+        }
+        for (key, value) in [
+            ("symmetric", json!(false)),
+            ("dynamic", json!(true)),
+            ("dynamic", json!("local")),
+        ] {
+            let mut group = block.clone();
+            group["weights"][key] = value;
+            assert!(compressed_fp8(group)
+                .normalize_compressed_tensors()
+                .is_err());
+        }
+        let mut group = block;
+        group["input_activations"] =
+            json!({"type":"float","num_bits":8,"dynamic":true,"strategy":"group","group_size":32});
+        assert!(compressed_fp8(group)
+            .normalize_compressed_tensors()
+            .is_err());
+        let mut missing = compressed_fp8(json!({}));
+        missing.format = Some("float-quantized".into());
+        missing.config_groups = None;
+        assert!(missing.normalize_compressed_tensors().is_err());
     }
 }

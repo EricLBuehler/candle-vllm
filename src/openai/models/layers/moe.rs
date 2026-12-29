@@ -18,7 +18,11 @@ use std::rc::Rc;
 /// Apply gated activation on fused gate_up tensor.
 /// Uses optimized `silu_and_mul` kernel for SiLU activation, falls back to
 /// generic tensor operations for other activations (e.g., GeluPytorchTanh).
-fn gated_activation(gate_up: &Tensor, half_dim: usize, act: &Activation) -> Result<Tensor> {
+pub(crate) fn gated_activation(
+    gate_up: &Tensor,
+    half_dim: usize,
+    act: &Activation,
+) -> Result<Tensor> {
     if matches!(act, Activation::Silu) {
         silu_and_mul(gate_up, half_dim)
     } else {
@@ -80,7 +84,7 @@ enum PackedDownLayout {
     HiddenInter,
 }
 
-fn qwen_moe_cfg(cfg: &Config) -> Result<QwenMoEConfig> {
+pub(crate) fn qwen_moe_cfg(cfg: &Config) -> Result<QwenMoEConfig> {
     if let Some(MoEConfig::QwenMoE(moe_cfg)) = &cfg.moe_config {
         Ok(moe_cfg.clone())
     } else {
@@ -122,6 +126,9 @@ fn resolve_packed_gate_up_layout(cfg: &Config) -> Result<PackedGateUpLayout> {
             | "Qwen3NextForCausalLM"
             | "Qwen3NextForConditionalGeneration"
             | "Gemma4ForConditionalGeneration"
+            | "HYV4FlashForConditionalGeneration"
+            | "HYV4FlashForCausalLM"
+            | "hy_v4_flash"
             | "Gemma4ForCausalLM"
     ) {
         return Ok(PackedGateUpLayout::InterPacked);
@@ -151,6 +158,9 @@ fn resolve_packed_down_layout(cfg: &Config) -> PackedDownLayout {
             | "Qwen3NextForCausalLM"
             | "Qwen3NextForConditionalGeneration"
             | "Gemma4ForConditionalGeneration"
+            | "HYV4FlashForConditionalGeneration"
+            | "HYV4FlashForCausalLM"
+            | "hy_v4_flash"
             | "Gemma4ForCausalLM"
     ) {
         PackedDownLayout::HiddenInter
@@ -332,6 +342,7 @@ fn get_hidden_act(cfg: &Config) -> Activation {
 
 #[allow(dead_code)]
 pub struct FusedMoe {
+    latent: Option<(Tensor, f64)>,
     gate: Linear,
     gate_up_w: Tensor,
     w_size_n: usize,
@@ -346,6 +357,78 @@ pub struct FusedMoe {
 }
 
 impl FusedMoe {
+    /// Hy4 routes in FP32 before projecting the hidden state into expert space.
+    pub(crate) fn new_latent(
+        cfg: &Config,
+        vb: VarBuilder,
+        comm: Rc<Comm>,
+        dtype: DType,
+        width: usize,
+        limit: f64,
+    ) -> Result<Self> {
+        let moe = qwen_moe_cfg(cfg)?;
+        let n = moe.num_experts.unwrap_or(0);
+        if n == 0 || moe.n_group.unwrap_or(1) != 1 {
+            candle::bail!("Invalid Hy4 expert groups")
+        }
+        let gate = vb.pp("gate");
+        let bias =
+            gate.get_with_hints_dtype(n, "e_score_correction_bias", Shard::default(), DType::F32)?;
+        let gate = Linear::new(
+            gate.get_with_hints_dtype(
+                (n, cfg.hidden_size),
+                "weight",
+                Shard::default(),
+                DType::F32,
+            )?,
+            None,
+        );
+        let expert_cfg = Config {
+            hidden_size: width,
+            ..cfg.clone()
+        };
+        let (g, u, down_w) = load_packed_experts(&expert_cfg, vb.pp("experts"), comm.clone())?;
+        Ok(Self {
+            gate,
+            latent: Some((bias, limit)),
+            gate_up_w: Tensor::cat(&[&g, &u], 1)?,
+            w_size_n: g.dim(1)?,
+            down_w,
+            act: get_hidden_act(cfg),
+            norm_topk_prob: moe.norm_topk_prob,
+            routed_scaling_factor: moe.routed_scaling_factor,
+            num_experts_per_tok: moe.num_experts_per_tok,
+            world_size: comm.world_size(),
+            all_reduce: AllReduce::new(comm),
+            dtype,
+        })
+    }
+    pub(crate) fn forward_latent(
+        &self,
+        x: &Tensor,
+        latent: &Tensor,
+        prefill: bool,
+    ) -> Result<Tensor> {
+        let (bias, _) = self
+            .latent
+            .as_ref()
+            .ok_or_else(|| candle::Error::Msg("Missing latent router".into()))?;
+        let scores = candle_nn::ops::sigmoid(&self.gate.forward(&x.to_dtype(DType::F32)?)?)?;
+        let ids = select_topk_indices(
+            &scores.broadcast_add(bias)?,
+            self.num_experts_per_tok,
+            prefill,
+        )?;
+        let mut weights = scores.gather(&ids, D::Minus1)?;
+        if self.norm_topk_prob {
+            weights = weights.broadcast_div(&weights.sum_keepdim(D::Minus1)?)?;
+        }
+        if let Some(scale) = self.routed_scaling_factor {
+            weights = (weights * scale)?;
+        }
+        self.forward_with_routing(latent, weights, ids, prefill)
+    }
+
     pub fn new(cfg: &Config, vb: VarBuilder, comm: Rc<Comm>, dtype: DType) -> Result<Self> {
         let moe_cfg = qwen_moe_cfg(cfg)?;
         let num_experts = moe_cfg.num_experts.unwrap_or(0);
@@ -370,6 +453,7 @@ impl FusedMoe {
         let w_size_n = gate_up_w.dim(1)? / 2;
 
         Ok(Self {
+            latent: None,
             gate,
             gate_up_w,
             w_size_n,
@@ -405,6 +489,7 @@ impl FusedMoe {
         let w_size_n = gate_up_w.dim(1)? / 2;
 
         Ok(Self {
+            latent: None,
             gate,
             gate_up_w,
             w_size_n,
@@ -459,7 +544,25 @@ impl FusedMoe {
             is_prefill,
         )?;
 
-        let down_inputs = gated_activation(&gate_up, self.w_size_n, &self.act)?;
+        let down_inputs = if let Some(limit) = self.latent.as_ref().map(|(_, limit)| *limit) {
+            if gate_up.device().is_cuda() && gate_up.dtype() == DType::BF16 {
+                attention_rs::moe_w2::moe_w2_swiglu_clamp_bf16(
+                    &gate_up,
+                    self.w_size_n,
+                    limit as f32,
+                )?
+            } else {
+                let gate = gate_up
+                    .narrow(D::Minus1, 0, self.w_size_n)?
+                    .minimum(limit)?;
+                let up = gate_up
+                    .narrow(D::Minus1, self.w_size_n, self.w_size_n)?
+                    .clamp(-limit, limit)?;
+                (gate.silu()? * up)?
+            }
+        } else {
+            gated_activation(&gate_up, self.w_size_n, &self.act)?
+        };
 
         let mut ys = moe::moe_gemm(
             &down_inputs,
@@ -808,7 +911,7 @@ impl FusedMoeISQ {
                 self.dtype,
             )?
         };
-        let mut ys = ys.reshape((num_tokens, (), hidden_dim))?.sum(D::Minus2)?;
+        let mut ys = attention_rs::moe::sum_experts(&ys.reshape((num_tokens, (), hidden_dim))?)?;
         if self.world_size > 1 {
             ys = self.all_reduce.apply(&ys)?;
         }
@@ -1818,7 +1921,7 @@ impl FusedMoeFp8 {
 
         let down_inputs = gated_activation(&gate_up, self.w_size_n, &self.act)?;
 
-        let mut ys = moe_gemm_fp8(
+        let ys = moe_gemm_fp8(
             &down_inputs,
             &self.down_experts,
             &self.down_experts_scale,
@@ -1830,8 +1933,8 @@ impl FusedMoeFp8 {
             self.block_size[1],
             is_prefill,
         )?
-        .reshape((num_tokens, (), hidden_dim))?
-        .sum(D::Minus2)?;
+        .reshape((num_tokens, (), hidden_dim))?;
+        let mut ys = moe::sum_experts(&ys)?;
 
         if self.world_size > 1 {
             ys = self.all_reduce.apply(&ys)?;
@@ -3238,5 +3341,219 @@ impl FusedMoeNvfp4 {
             ys = self.all_reduce.apply(&ys)?;
         }
         Ok(ys.to_dtype(self.dtype)?)
+    }
+}
+
+/// Packed 2-bit MoE expert weights and UE8M0 scales.
+pub struct MoeW2ExpertWeights {
+    pub gate_up_planes: Tensor,
+    pub gate_up_scales: Tensor,
+    pub down_planes: Tensor,
+    pub down_scales: Tensor,
+    pub gate_up_n: usize,
+    pub gate_up_k: usize,
+    pub down_n: usize,
+    pub down_k: usize,
+}
+
+// attention.rs b69d2e0 uses signed 32-bit byte offsets for the first
+// unpacked FP8 element of each expert. The full V4 Flash gate/up table
+// spans 4 GiB on one rank. Keep each launch's last base offset in range.
+fn w2_experts_per_launch(n: usize, k: usize) -> Result<usize> {
+    let stride = n
+        .checked_mul(k)
+        .filter(|&x| x > 0 && x <= i32::MAX as usize)
+        .ok_or_else(|| candle_core::Error::Msg(format!("Invalid W2 expert shape {n}x{k}")))?;
+    Ok(i32::MAX as usize / stride + 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn w2_gemm(
+    xs: &Tensor,
+    planes: &Tensor,
+    scales: &Tensor,
+    weights: &Option<Tensor>,
+    sorted: &Tensor,
+    ids: &Tensor,
+    topk: usize,
+    n: usize,
+    k: usize,
+    prefill: bool,
+) -> Result<Tensor> {
+    let count = planes.dim(0)?;
+    let chunk = w2_experts_per_launch(n, k)?;
+    // Decode only unpacks the routed experts. Smaller tables fit in one launch.
+    if count <= chunk || (!prefill && ids.elem_count() <= chunk) {
+        return moe::moe_gemm_w2(
+            xs, planes, scales, weights, sorted, ids, topk, n, k, prefill,
+        );
+    }
+    #[cfg(feature = "cuda")]
+    {
+        use attention_rs::{deepseek_v4::copy_contiguous_into, moe_w2};
+        if ids
+            .flatten_all()?
+            .to_vec1::<u32>()?
+            .iter()
+            .any(|&id| id as usize >= count)
+        {
+            candle_core::bail!("W2 route outside {count}-expert table");
+        }
+        let input = moe_w2::moe_w2_quantize_dequantize_activation(xs)?;
+        let all_w = Tensor::zeros((count, n, k), DType::U8, xs.device())?;
+        let all_s = Tensor::zeros((count, n, k / 32), DType::F32, xs.device())?;
+        for start in (0..count).step_by(chunk) {
+            let len = (count - start).min(chunk);
+            let (w, s) = moe_w2::moe_w2_unpack_to_fp8(
+                &planes.narrow(0, start, len)?,
+                &scales.narrow(0, start, len)?,
+                n,
+                k,
+            )?;
+            copy_contiguous_into(&all_w, &w, start * n * k)?;
+            copy_contiguous_into(&all_s, &s, start * n * (k / 32))?;
+        }
+        moe::moe_gemm_fp8(
+            &input, &all_w, &all_s, weights, sorted, ids, topk, 1, 32, true,
+        )
+    }
+    #[cfg(not(feature = "cuda"))]
+    candle_core::bail!("W2 experts require CUDA")
+}
+
+#[test]
+fn w2_unpack_limits_expert_base_offsets() -> Result<()> {
+    assert_eq!(w2_experts_per_launch(4096, 4096)?, 128);
+    assert_eq!(w2_experts_per_launch(2048, 4096)?, 256);
+    assert!(w2_experts_per_launch(0, 4096).is_err());
+    Ok(())
+}
+
+impl MoeW2ExpertWeights {
+    /// GPU-side re-quant of MXFP4/e2m1 expert tensors into 2-bit planes.
+    pub fn pack_from_mxfp4(
+        gate_up_blocks: &Tensor,
+        gate_up_scales: &Tensor,
+        down_blocks: &Tensor,
+        down_scales: &Tensor,
+    ) -> Result<Self> {
+        let e = gate_up_blocks.dim(0)?;
+        let n = gate_up_blocks.dim(1)?;
+        let k_packed = gate_up_blocks.dim(2)?; // K/2
+        let k = k_packed * 2;
+
+        let gu_blocks = gate_up_blocks.contiguous()?;
+        let gu_scales = gate_up_scales.contiguous()?;
+        let gu_scales = match gu_scales.dims().len() {
+            3 => gu_scales,
+            2 => gu_scales.reshape((e, n, k / 32))?,
+            _ => candle_core::bail!(
+                "MoeW2ExpertWeights: unexpected gate_up_scales dims {:?}",
+                gu_scales.dims()
+            ),
+        };
+
+        let (gate_up_planes, gate_up_scales) =
+            attention_rs::moe_w2::moe_w2_pack_from_mxfp4(&gu_blocks, &gu_scales, n, k)?;
+
+        let dn_n = down_blocks.dim(1)?;
+        let dn_k_packed = down_blocks.dim(2)?;
+        let dn_k = dn_k_packed * 2;
+        let dn_blocks = down_blocks.contiguous()?;
+        let dn_scales = down_scales.contiguous()?;
+        let dn_scales = match dn_scales.dims().len() {
+            3 => dn_scales,
+            2 => dn_scales.reshape((e, dn_n, dn_k / 32))?,
+            _ => candle_core::bail!(
+                "MoeW2ExpertWeights: unexpected down_scales dims {:?}",
+                dn_scales.dims()
+            ),
+        };
+
+        let (down_planes, down_scales) =
+            attention_rs::moe_w2::moe_w2_pack_from_mxfp4(&dn_blocks, &dn_scales, dn_n, dn_k)?;
+
+        Ok(Self {
+            gate_up_planes,
+            gate_up_scales: gate_up_scales.reshape((e, n * (k / 32)))?,
+            down_planes,
+            down_scales: down_scales.reshape((e, dn_n * (dn_k / 32)))?,
+            gate_up_n: n,
+            gate_up_k: k,
+            down_n: dn_n,
+            down_k: dn_k,
+        })
+    }
+
+    /// Expert GEMM path only (caller supplies top-k routing).
+    pub fn forward(
+        &self,
+        xs: &Tensor,
+        topk_weights: &Tensor,
+        topk_ids: &Tensor,
+        act: &Activation,
+        swiglu_limit: f32,
+        dtype: DType,
+        is_prefill: bool,
+    ) -> Result<Tensor> {
+        let (num_tokens, hidden_dim) = xs.dims2()?;
+        let topk = topk_ids.dim(D::Minus1)?;
+
+        let moe_dtype = if dtype == DType::F32 {
+            DType::BF16
+        } else {
+            dtype
+        };
+        let xs = if xs.dtype() != moe_dtype {
+            xs.to_dtype(moe_dtype)?
+        } else {
+            xs.clone()
+        };
+
+        let (expert_ids, sorted_token_ids) = sort_expert_assignments(topk_ids, is_prefill)?;
+
+        let gate_up = w2_gemm(
+            &xs,
+            &self.gate_up_planes,
+            &self.gate_up_scales,
+            &None,
+            &sorted_token_ids,
+            &expert_ids,
+            topk,
+            self.gate_up_n,
+            self.gate_up_k,
+            is_prefill,
+        )?;
+
+        let down_inputs = if matches!(act, Activation::Silu) && swiglu_limit > 0.0 {
+            attention_rs::moe_w2::moe_w2_swiglu_clamp_bf16(
+                &gate_up,
+                self.gate_up_n / 2,
+                swiglu_limit,
+            )?
+        } else {
+            gated_activation(&gate_up, self.gate_up_n / 2, act)?
+        };
+        let down_inputs = if down_inputs.dtype() != moe_dtype {
+            down_inputs.to_dtype(moe_dtype)?
+        } else {
+            down_inputs
+        };
+
+        w2_gemm(
+            &down_inputs,
+            &self.down_planes,
+            &self.down_scales,
+            &Some(topk_weights.clone()),
+            &sorted_token_ids,
+            &expert_ids,
+            topk,
+            self.down_n,
+            self.down_k,
+            is_prefill,
+        )?
+        .reshape((num_tokens, topk, hidden_dim))?
+        .sum(1)?
+        .to_dtype(dtype)
     }
 }

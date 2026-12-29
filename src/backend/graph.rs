@@ -517,15 +517,13 @@ impl<M: CudaGraphModule> GraphCapturer<M> {
         let block_tables = Tensor::zeros((max_bs, max_num_blocks), DType::U32, device)?;
         #[cfg(feature = "flashinfer")]
         let (flashinfer_indptr, flashinfer_indices, flashinfer_last_len, last_len_host) = {
-            let mut indptr = Vec::with_capacity(max_bs + 1);
-            indptr.push(0u32);
-            let mut indices = Vec::with_capacity(max_bs * max_num_blocks);
-            for _ in 0..max_bs {
-                for i in 0..max_num_blocks {
-                    indices.push(i as u32);
-                }
-                indptr.push(indices.len() as u32);
-            }
+            // The graph has room for the advertised context even when the
+            // physical KV pool is smaller (e.g. Muse's 1M context). During
+            // capture all dummy slots reference page zero, just like block_tables.
+            // Replay copies the scheduler's real physical page IDs.
+            let indptr = (0..=max_bs)
+                .map(|i| (i * max_num_blocks) as u32)
+                .collect::<Vec<_>>();
             let last = if self.max_model_len == 0 {
                 0u32
             } else {
@@ -534,7 +532,7 @@ impl<M: CudaGraphModule> GraphCapturer<M> {
             let last_len = vec![last; max_bs];
             (
                 Tensor::from_vec(indptr, (max_bs + 1,), device)?,
-                Tensor::from_vec(indices, (max_bs * max_num_blocks,), device)?,
+                Tensor::zeros((max_bs * max_num_blocks,), DType::U32, device)?,
                 Tensor::from_vec(last_len.clone(), (max_bs,), device)?,
                 last_len,
             )
@@ -721,10 +719,9 @@ impl<M: CudaGraphModule> GraphCapturer<M> {
 
         #[cfg(feature = "flashinfer")]
         let (flashinfer_indptr, flashinfer_indices, flashinfer_last_len) = {
-            let indices: Vec<u32> = (0..max_num_blocks as u32).collect();
             (
                 Tensor::from_vec(vec![0u32, max_num_blocks as u32], (2,), device)?,
-                Tensor::from_vec(indices, (max_num_blocks,), device)?,
+                Tensor::zeros((max_num_blocks,), DType::U32, device)?,
                 Tensor::from_vec(vec![last_page_len], (1,), device)?,
             )
         };

@@ -397,7 +397,7 @@ impl DeepSeek {
 
         let mut quant_config = ds_cfg.quantization_config.clone();
         if let Some(ref mut qcfg) = quant_config {
-            qcfg.normalize_compressed_tensors();
+            qcfg.normalize_compressed_tensors()?;
         }
 
         let architectures = ds_cfg

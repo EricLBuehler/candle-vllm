@@ -27,6 +27,7 @@ impl InputMetadataExt for InputMetadata {
 #[cfg(feature = "flashinfer")]
 #[derive(Clone, Copy, Debug)]
 pub struct FlashInferKvParams {
+    pub sliding_window: Option<usize>,
     pub kv_dtype: candle::DType,
     pub out_dtype: candle::DType,
     pub page_size: usize,
@@ -35,6 +36,17 @@ pub struct FlashInferKvParams {
     pub num_qo_heads: usize,
 }
 
+#[cfg(feature = "flashinfer")]
+impl FlashInferKvParams {
+    // Once a local window is full, local and global layers can split the same KV pages differently.
+    pub fn prefill_window(&self, lens: &[u32]) -> attention_rs::flashinfer::PrefillWindow {
+        use attention_rs::flashinfer::PrefillWindow;
+        match self.sliding_window {
+            Some(w) if w > 0 && lens.iter().any(|&n| n as usize > w) => PrefillWindow::Mixed,
+            _ => PrefillWindow::Uniform(None),
+        }
+    }
+}
 pub fn get_dtype(dtype: Option<String>) -> candle::DType {
     let dtype = match dtype.as_deref() {
         Some("f16") => candle::DType::F16,
@@ -171,11 +183,21 @@ pub fn get_cache_config(
 
     let tq_full = matches!(kvcache_dtype, KvCacheDtype::Turbo4 | KvCacheDtype::Turbo3);
 
-    let base_per_block = if tq_full {
+    // V4 persists the SWA ring, compressed rows, index keys and recurrent residuals in 256-token pages.
+    let block_size = if config.is_deepseek_v4() {
+        crate::openai::models::layers::ds_v4::V4_NATIVE_BLOCK_SIZE
+    } else {
+        block_size
+    };
+    let base_per_block = if config.is_deepseek_v4() {
+        let specs =
+            crate::openai::models::deepseek4::DeepSeekV4Config::from_config(config).specs(config);
+        crate::openai::models::layers::ds_v4::v4_bytes_per_native_page(&specs)
+    } else if tq_full {
         0
     } else if config.is_mla() {
         block_size * (config.mla_kv_lora_rank() + config.mla_qk_rope_head_dim()) * dsize * kv_layers
-    } else if let Some(ref per_layer_cfg) = config.gemma4_per_layer_cache_config() {
+    } else if let Some(ref per_layer_cfg) = config.per_layer_cache_config() {
         let mut total = 0usize;
         for &(kv_heads, head_dim) in per_layer_cfg {
             let kv_heads_sharded = kv_heads_per_shard(kv_heads);
@@ -197,7 +219,7 @@ pub fn get_cache_config(
 
     let tq_per_block = match kvcache_dtype {
         KvCacheDtype::Turbo8 => {
-            if let Some(ref per_layer_cfg) = config.gemma4_per_layer_cache_config() {
+            if let Some(ref per_layer_cfg) = config.per_layer_cache_config() {
                 per_layer_cfg
                     .iter()
                     .map(|&(kv_heads, hd)| {
@@ -212,7 +234,7 @@ pub fn get_cache_config(
             }
         }
         KvCacheDtype::Turbo4 => {
-            if let Some(ref per_layer_cfg) = config.gemma4_per_layer_cache_config() {
+            if let Some(ref per_layer_cfg) = config.per_layer_cache_config() {
                 per_layer_cfg
                     .iter()
                     .map(|&(kv_heads, hd)| {
@@ -227,7 +249,7 @@ pub fn get_cache_config(
             }
         }
         KvCacheDtype::Turbo3 => {
-            if let Some(ref per_layer_cfg) = config.gemma4_per_layer_cache_config() {
+            if let Some(ref per_layer_cfg) = config.per_layer_cache_config() {
                 per_layer_cfg
                     .iter()
                     .map(|&(kv_heads, hd)| {
@@ -269,7 +291,7 @@ pub fn get_cache_config(
     // Match xInfer's default CPU swap policy: reserve half as many CPU KV
     // blocks as GPU KV blocks. A non-zero `kvcache_mem_cpu` remains an
     // explicit megabyte override for callers that need a fixed budget.
-    let num_cpu_blocks = if cfg!(feature = "cuda") {
+    let num_cpu_blocks = if cfg!(feature = "cuda") && !config.is_deepseek_v4() {
         if kvcache_mem_cpu == 0 {
             num_gpu_blocks / 2
         } else {
@@ -284,6 +306,8 @@ pub fn get_cache_config(
         num_cpu_blocks,
         if !cfg!(feature = "cuda") {
             "CPU swap disabled for non-CUDA device"
+        } else if config.is_deepseek_v4() {
+            "CPU swap disabled for DeepSeek V4 pages"
         } else if kvcache_mem_cpu == 0 {
             "CPU default 0.5x GPU blocks"
         } else {

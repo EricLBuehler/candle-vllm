@@ -22,6 +22,7 @@ use crate::{
         },
         models::{
             deepseek::DeepSeek,
+            deepseek4::DeepSeekV4ForCausalLM,
             dflash::{DFlashDrafter, DFlashModelConfig},
             gemma::Gemma,
             gemma3::Gemma3,
@@ -29,11 +30,13 @@ use crate::{
             gemma4::Gemma4,
             glm4::GLM4,
             glm4_moe_lite::GLM4MoeLiteForCausalLM,
+            hy_v4_flash::HyV4FlashForConditionalGeneration,
             llama::Llama,
             llama4::LLama4ForConditionalGeneration,
             minimax::MiniMaxForCausalLM,
             mistral::Mistral,
             mistral3_vl::Mistral3ForConditionalGeneration,
+            muse_glimmer::MuseGlimmerForConditionalGeneration,
             phi2::Phi2,
             phi4::Phi4ForCausalLM as Phi4,
             quantized_deepseek::GGUFDeepSeek,
@@ -87,6 +90,9 @@ pub enum LLMModel {
     Qwen3MoE(Arc<Qwen3MoE>),
     Qwen3_5(Arc<Qwen3_5>),
     Qwen3_5MoE(Arc<Qwen3_5MoE>),
+    HyV4Flash(Arc<HyV4FlashForConditionalGeneration>),
+    MuseGlimmer(Arc<MuseGlimmerForConditionalGeneration>),
+    DeepSeekV4(Arc<DeepSeekV4ForCausalLM>),
     Qwen4(Arc<Qwen4ForCausalLM>),
     Qwen3VL(Arc<Qwen3VLForConditionalGeneration>),
     Gemma(Arc<Gemma>),
@@ -130,6 +136,8 @@ fn tool_model_type_for(model: &LLMModel) -> ToolModelType {
         LLMModel::Gemma(_) => ToolModelType::Gemma,
         LLMModel::Gemma3(_) | LLMModel::Gemma3VL(_) => ToolModelType::Gemma3,
         LLMModel::Gemma4(_) => ToolModelType::Gemma4,
+        LLMModel::HyV4Flash(_) => ToolModelType::HyV4Flash,
+        LLMModel::MuseGlimmer(_) => ToolModelType::MuseGlimmer,
         LLMModel::MiniMax(_) => ToolModelType::MiniMax,
         LLMModel::Mistral(_) | LLMModel::Mistral3VL(_) => ToolModelType::Mistral,
         LLMModel::Yi(_) => ToolModelType::Yi,
@@ -139,7 +147,9 @@ fn tool_model_type_for(model: &LLMModel) -> ToolModelType {
         | LLMModel::GLM4GGUF(_)
         | LLMModel::GLM5(_)
         | LLMModel::GLM5GGUF(_) => ToolModelType::GLM4,
-        LLMModel::DeepSeek(_) | LLMModel::DeepSeekGGUF(_) => ToolModelType::DeepSeek,
+        LLMModel::DeepSeekV4(_) | LLMModel::DeepSeek(_) | LLMModel::DeepSeekGGUF(_) => {
+            ToolModelType::DeepSeek
+        }
         LLMModel::Phi2(_) | LLMModel::Phi3GGUF(_) => ToolModelType::Phi,
         LLMModel::Phi4(_) => ToolModelType::Phi4,
     }
@@ -861,6 +871,7 @@ impl DefaultLoader {
                         | "qwen3moe"
                         | "qwen35"
                         | "qwen35moe"
+                        | "muse-glimmer"
                         | "qwen4exp"
                         | "glm4"
                         | "glm-dsa"
@@ -1095,6 +1106,24 @@ impl DefaultLoader {
                         )
                     }
                 }
+                "muse-glimmer" => {
+                    let model = MuseGlimmerForConditionalGeneration::from_gguf(
+                        &vb,
+                        paths
+                            .get_auxiliary_filenames()
+                            .first()
+                            .map(PathBuf::as_path),
+                        gguf_comm.clone(),
+                        dtype,
+                        Arc::clone(&reporter),
+                    )?;
+                    let cfg = model.config.clone();
+                    (
+                        LLMModel::MuseGlimmer(Arc::new(model)),
+                        cfg,
+                        SeparatorStyle::Qwen,
+                    )
+                }
                 "qwen4exp" => {
                     let model = Qwen4ForCausalLM::from_gguf(
                         &vb,
@@ -1293,6 +1322,17 @@ impl DefaultLoader {
                 "Qwen3_5ForCausalLM" | "Qwen3_5ForConditionalGeneration" => {
                     Qwen3_5::load_config(&cfile, isq.clone())?
                 }
+                "HYV4FlashForConditionalGeneration" | "HYV4FlashForCausalLM" | "hy_v4_flash" => {
+                    HyV4FlashForConditionalGeneration::load_config(&cfile, isq.clone())?
+                }
+                "MuseGlimmerForConditionalGeneration"
+                | "MuseGlimmerForCausalLM"
+                | "muse-glimmer" => {
+                    MuseGlimmerForConditionalGeneration::load_config(&cfile, isq.clone())?
+                }
+                "DeepseekV4ForCausalLM" | "DeepSeekV4ForCausalLM" => {
+                    DeepSeekV4ForCausalLM::load_config(&cfile, isq.clone())?
+                }
                 "Qwen4ExpForCausalLM"
                 | "Qwen4ExpForConditionalGeneration"
                 | "Qwen4ForCausalLM"
@@ -1348,7 +1388,9 @@ impl DefaultLoader {
             }
             if !matches!(
                 arch.as_str(),
-                "DeepseekV2ForCausalLM"
+                "DeepseekV4ForCausalLM"
+                    | "DeepSeekV4ForCausalLM"
+                    | "DeepseekV2ForCausalLM"
                     | "DeepseekV3ForCausalLM"
                     | "DeepseekV32ForCausalLM"
                     | "GlmMoeDsaForCausalLM"
@@ -1375,8 +1417,13 @@ impl DefaultLoader {
                 config.kvcache_dtype = crate::openai::models::KvCacheDtype::Fp8;
             }
 
+            if config.needs_host_pages()
+                && config.kvcache_dtype != crate::openai::models::KvCacheDtype::Auto
+            {
+                candle_core::bail!("{} requires the native BF16 cache", arch);
+            }
             if let Some(qcfg) = &mut config.quantization_config {
-                qcfg.normalize_compressed_tensors();
+                qcfg.normalize_compressed_tensors()?;
                 if let Some(mode) = &qcfg.mode {
                     if mode.eq_ignore_ascii_case("mxfp4") {
                         panic!(
@@ -1619,6 +1666,24 @@ impl DefaultLoader {
                                 Qwen::new(vb, &config, dtype, &device, comm, Arc::clone(&reporter))
                                     .unwrap(),
                             )),
+                            SeparatorStyle::Qwen,
+                        ),
+                        "HYV4FlashForConditionalGeneration" | "HYV4FlashForCausalLM" | "hy_v4_flash" => (
+                            LLMModel::HyV4Flash(Arc::new(HyV4FlashForConditionalGeneration::new(
+                                &vb, comm, &config, dtype, &paths, Arc::clone(&reporter),
+                            )?)),
+                            SeparatorStyle::Qwen,
+                        ),
+                        "MuseGlimmerForConditionalGeneration" | "MuseGlimmerForCausalLM" | "muse-glimmer" => (
+                            LLMModel::MuseGlimmer(Arc::new(MuseGlimmerForConditionalGeneration::new(
+                                &vb, comm, &config, dtype, Arc::clone(&reporter),
+                            )?)),
+                            SeparatorStyle::Qwen,
+                        ),
+                        "DeepseekV4ForCausalLM" | "DeepSeekV4ForCausalLM" => (
+                            LLMModel::DeepSeekV4(Arc::new(DeepSeekV4ForCausalLM::new(
+                                &vb, comm, &config, dtype, &device, Arc::clone(&reporter),
+                            )?)),
                             SeparatorStyle::Qwen,
                         ),
                         "Qwen4ExpForCausalLM" | "Qwen4ExpForConditionalGeneration"
@@ -2075,6 +2140,9 @@ impl DefaultLoader {
                             }
                         }
                     }
+                    if chat_template.is_none() && matches!(&model, LLMModel::DeepSeekV4(_)) {
+                        chat_template = Some(crate::openai::models::deepseek4::DEEPSEEK_V4_CHAT_TEMPLATE.into());
+                    }
                     (tokenizer, chat_template, bos, eos)
                 } else if gguf {
                     use crate::backend::gguf::{get_gguf_info, Content, GGUFInfo};
@@ -2131,6 +2199,11 @@ impl DefaultLoader {
                                 stop_token_ids.extend(tks)
                             }
                         }
+                    }
+                }
+                if matches!(&model, LLMModel::MuseGlimmer(_)) {
+                    if let Some(eot) = tokenizer.token_to_id("<|eot|>") {
+                        stop_token_ids.push(eot);
                     }
                 }
                 //custom stop tokens
@@ -2300,6 +2373,7 @@ impl DefaultPipeline {
             GLM4,
             GLM4MoeLite,
             DeepSeek,
+            DeepSeekV4,
             GLM5,
             LlamaGGUF,
             Phi3GGUF,
@@ -2312,7 +2386,8 @@ impl DefaultPipeline {
             DeepSeekGGUF,
         );
         #[cfg(all(feature = "cuda", feature = "graph", feature = "flashinfer"))]
-        let skip_flashinfer = config.kvcache_dtype.is_turboquant()
+        let skip_flashinfer = config.needs_host_pages()
+            || config.kvcache_dtype.is_turboquant()
             || (config.kvcache_dtype.is_fp8_keys() && !attention_rs::has_flashinfer_fp8_e4m3())
             || config.gemma4_per_layer_cache_config().is_some();
 
@@ -2327,6 +2402,7 @@ impl DefaultPipeline {
             None
         } else if config.is_mla() {
             Some(FlashInferKvParams {
+                sliding_window: config.sliding_window,
                 kv_dtype: _kv_cache_dtype,
                 out_dtype: dtype,
                 page_size: block_size,
@@ -2340,6 +2416,7 @@ impl DefaultPipeline {
             let flash_compatible = per_layer_cfg.iter().find(|(_kv_heads, hd)| *hd <= 256);
             if let Some(&(kv_heads, hd)) = flash_compatible {
                 Some(FlashInferKvParams {
+                    sliding_window: config.sliding_window,
                     kv_dtype: _kv_cache_dtype,
                     out_dtype: dtype,
                     page_size: block_size,
@@ -2353,6 +2430,7 @@ impl DefaultPipeline {
             }
         } else {
             Some(FlashInferKvParams {
+                sliding_window: config.sliding_window,
                 kv_dtype: _kv_cache_dtype,
                 out_dtype: dtype,
                 page_size: block_size,
@@ -2529,6 +2607,23 @@ impl DefaultPipeline {
             }
             LLMModel::Qwen3_5(qwen) => {
                 qwen.forward(&input_tokens, input_positions, kv_cache, input_metadata)
+            }
+            LLMModel::HyV4Flash(model) => model.forward(
+                &input_tokens,
+                input_positions,
+                kv_cache,
+                input_metadata,
+                images,
+            ),
+            LLMModel::MuseGlimmer(model) => model.forward(
+                &input_tokens,
+                input_positions,
+                kv_cache,
+                input_metadata,
+                images,
+            ),
+            LLMModel::DeepSeekV4(model) => {
+                model.forward(&input_tokens, input_positions, kv_cache, input_metadata)
             }
             LLMModel::Qwen4(qwen) => {
                 qwen.forward(&input_tokens, input_positions, kv_cache, input_metadata)
@@ -2929,6 +3024,23 @@ impl DefaultPipeline {
             LLMModel::Qwen3_5(qwen3_5) => {
                 qwen3_5.forward_embedding(&input_tokens, input_positions, kv_cache, input_metadata)
             }
+            LLMModel::HyV4Flash(model) => model.forward_embedding(
+                &input_tokens,
+                input_positions,
+                kv_cache,
+                input_metadata,
+                None,
+            ),
+            LLMModel::MuseGlimmer(model) => model.forward_embedding(
+                &input_tokens,
+                input_positions,
+                kv_cache,
+                input_metadata,
+                None,
+            ),
+            LLMModel::DeepSeekV4(model) => {
+                model.forward_embedding(&input_tokens, input_positions, kv_cache, input_metadata)
+            }
             LLMModel::Qwen4(qwen4) => {
                 qwen4.forward_embedding(&input_tokens, input_positions, kv_cache, input_metadata)
             }
@@ -3052,7 +3164,10 @@ impl DefaultPipeline {
             .stream_decoders
             .write()
             .entry(group.group_id)
-            .or_default()
+            .or_insert_with(|| super::StreamDecoder {
+                recipient: matches!(&self.model, LLMModel::MuseGlimmer(_)).then(Default::default),
+                ..Default::default()
+            })
             .step(&self.tokenizer, next_token)?
             .unwrap_or_default();
         let custom_stop_token_match = match &group.sampling_params.stop {
@@ -3178,6 +3293,9 @@ impl DefaultPipeline {
             LLMModel::Qwen(qwen) => qwen.get_config().clone(),
             LLMModel::Qwen3MoE(qwen) => qwen.get_config().clone(),
             LLMModel::Qwen3_5(qwen) => qwen.get_config().clone(),
+            LLMModel::HyV4Flash(model) => model.config.clone(),
+            LLMModel::MuseGlimmer(model) => model.config.clone(),
+            LLMModel::DeepSeekV4(model) => model.config.clone(),
             LLMModel::Qwen4(qwen) => qwen.get_config().clone(),
             LLMModel::Qwen3_5MoE(qwen) => qwen.get_config().clone(),
             LLMModel::Qwen3VL(qwen) => qwen.get_config().clone(),
@@ -3225,6 +3343,7 @@ impl DefaultPipeline {
     pub fn release_sequence_state(&self, sequence_id: usize) {
         match &self.model {
             LLMModel::Qwen3_5(model) => model.release_sequence_state(sequence_id),
+            LLMModel::DeepSeekV4(model) => model.clear_seq_state(sequence_id),
             LLMModel::Qwen4(model) => model.release_sequence_state(sequence_id),
             LLMModel::Qwen3_5MoE(model) => model.release_sequence_state(sequence_id),
             LLMModel::Qwen3VL(model) => model.release_sequence_state(sequence_id),
@@ -3353,6 +3472,8 @@ impl DefaultPipeline {
     #[cfg(all(feature = "cuda", feature = "graph"))]
     pub fn warmup_capture(&mut self, kv_caches: Option<&Vec<(Tensor, Tensor)>>) -> Result<()> {
         match &self.model {
+            LLMModel::HyV4Flash(_) => Ok(()),
+            LLMModel::DeepSeekV4(_) => Ok(()),
             LLMModel::Phi4(_) => Ok(()),
             LLMModel::Phi3GGUF(_) => Ok(()),
             #[cfg(not(feature = "flashinfer"))]

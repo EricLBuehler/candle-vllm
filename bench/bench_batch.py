@@ -15,12 +15,12 @@ import time
 import requests
 
 
-def run_batch(url, model, batch, limit, temperature, repeats=0):
+def run_batch(url, model, batch, limit, temperature, repeats=0, *, single=False):
     barrier = threading.Barrier(batch)
 
     def request(index):
         prompt = (
-            f"Topic {index}: "
+            ("" if single else f"Topic {index}: ")
             + "The quick brown fox jumps over the lazy dog. " * repeats
             + "Write a long and detailed essay about the history of computers and mathematics."
         )
@@ -29,13 +29,13 @@ def run_batch(url, model, batch, limit, temperature, repeats=0):
             messages=[dict(role="user", content=prompt)],
             max_tokens=limit,
             temperature=temperature,
-            top_k=20,
-            top_p=0.95,
             stream=True,
             thinking=False,
             ignore_eos=True,  # Keep the timed workloads at a fixed token count.
             stream_options=dict(include_usage=True),
         )
+        if not single:
+            data.update(top_k=20, top_p=0.95)
         first = usage = None
         barrier.wait(timeout=30)
         start = time.perf_counter()
@@ -75,19 +75,30 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:9906/v1")
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument(
+        "--single", action="store_true",
+        help="Measure one request at a time with a roughly 1K prompt and 512 greedy output tokens",
+    )
     args = parser.parse_args()
+    if args.runs < 1:
+        parser.error("--runs must be positive")
     url = args.url.rstrip("/")
     response = requests.get(f"{url}/models", timeout=10)
     response.raise_for_status()
     model = response.json()["data"][0]["id"]
-    for case in [(1, 8, 0), (8, 8, 0.8), (1, 2, 0, 200)]:
-        run_batch(url, model, *case)
-    cases = [(b, 96, t, 0) for b in (1, 8, 32) for t in (0, 0.8)]
-    cases += [(1, 2, 0, 200), (8, 2, 0, 48)]
+    if args.single:
+        cases = [(1, 512, 0, 100)]
+        warmups = cases
+    else:
+        warmups = [(1, 8, 0), (8, 8, 0.8), (1, 2, 0, 200)]
+        cases = [(b, 96, t, 0) for b in (1, 8, 32) for t in (0, 0.8)]
+        cases += [(1, 2, 0, 200), (8, 2, 0, 48)]
+    for case in warmups:
+        run_batch(url, model, *case, single=args.single)
     samples = {case: [] for case in cases}
     for _ in range(args.runs):
         for case in cases:
-            samples[case].append(run_batch(url, model, *case))
+            samples[case].append(run_batch(url, model, *case, single=args.single))
     for (batch, limit, temp, _), runs in samples.items():
         medians = {
             key: round(statistics.median(row[key] for row in runs), 2)
