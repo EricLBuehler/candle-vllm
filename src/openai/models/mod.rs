@@ -1356,6 +1356,59 @@ impl Config {
             Some("DeepseekV4ForCausalLM" | "DeepSeekV4ForCausalLM")
         )
     }
+    /// Shared by workspace planning, graph capture and eager attention.
+    pub(crate) fn uses_flashinfer(&self, world: usize) -> bool {
+        #[cfg(not(feature = "flashinfer"))]
+        {
+            let _ = world;
+            false
+        }
+        #[cfg(feature = "flashinfer")]
+        {
+            let world = world.max(1);
+            let cache = self.kvcache_dtype;
+            if self.needs_host_pages() {
+                return false;
+            }
+            let arch = self
+                .architectures
+                .as_ref()
+                .and_then(|v| v.first())
+                .map(String::as_str)
+                .unwrap_or("");
+            if cache.is_turboquant()
+                || matches!(
+                    arch,
+                    "Gemma3ForConditionalGeneration"
+                        | "Gemma3ForCausalLM"
+                        | "Gemma4ForConditionalGeneration"
+                        | "Gemma4ForCausalLM"
+                )
+            {
+                return false;
+            }
+            let qo = self.num_attention_heads / world;
+            let kv = (self.num_key_value_heads.unwrap_or(self.num_attention_heads) / world).max(1);
+            let group = qo / kv;
+            if !matches!(group, 1 | 2 | 3 | 4 | 5 | 6 | 8 | 16 | 32 | 64) {
+                return false;
+            }
+            if cache.is_fp8_keys() {
+                let compiled = attention_rs::has_flashinfer_fp8_e4m3();
+                if self.is_mla() {
+                    return compiled;
+                }
+                // Qwen4's dense FlashInfer shortcut requires matching activation and
+                // cache dtypes. FP8 pages always use its native sparse QSA kernel.
+                if self.is_qwen4() {
+                    return false;
+                }
+                let width = self.k_head_dim();
+                return flashinfer_fp8_shape(compiled, group, width);
+            }
+            true
+        }
+    }
     pub fn needs_host_pages(&self) -> bool {
         self.is_hy_v4_flash() || self.is_deepseek_v4()
     }
@@ -1769,4 +1822,18 @@ mod compressed_fp8_tests {
         missing.config_groups = None;
         assert!(missing.normalize_compressed_tensors().is_err());
     }
+}
+
+#[cfg(any(feature = "flashinfer", test))]
+fn flashinfer_fp8_shape(compiled: bool, group: usize, width: usize) -> bool {
+    compiled && matches!(width, 64 | 128 | 256) && !(group == 64 && width > 128)
+}
+
+#[test]
+fn fp8_flashinfer_requires_compiled_e4m3_and_supported_decode_shape() {
+    assert!(!flashinfer_fp8_shape(false, 8, 128));
+    assert!(flashinfer_fp8_shape(true, 8, 64));
+    assert!(flashinfer_fp8_shape(true, 8, 256));
+    assert!(!flashinfer_fp8_shape(true, 64, 256));
+    assert!(!flashinfer_fp8_shape(true, 8, 512));
 }

@@ -32,6 +32,15 @@
 curl -sSL https://ericlbuehler.github.io/candle-vllm/install.sh | bash
 ```
 
+**Windows x64 with one GeForce GPU**
+
+Run the following command in PowerShell. The installer detects the GPU and verifies the release ZIP. See the [Windows installation guide](docs/windows.md) or [WSL2 setup](docs/wsl.md).
+```powershell
+irm https://ericlbuehler.github.io/candle-vllm/install.ps1 | iex
+```
+
+To use a Hugging Face mirror, set `HF_ENDPOINT` to its base URL. The setting applies to model files, tokenizers, chat templates, draft checkpoints and GGUF shards.
+
 **Option 2 — Build from source**
 ```bash
 git clone git@github.com:EricLBuehler/candle-vllm.git
@@ -361,7 +370,7 @@ export NCCL_P2P_DISABLE=1  # disable P2P if encountering illegal memory access
 
 ### Speculative decoding: MTP and DFlash2
 
-Candle-vLLM supports two speculative-decoding modes for Qwen3.5/3.6/3.8-family targets:
+Qwen3.5, Qwen3.6 and Qwen3.8 support built-in MTP and external DFlash2. Qwen4 supports external DFlash2.
 
 - **Built-in MTP (Multi-Token Prediction):** the target checkpoint contains `mtp.*` weights. Use `--mtp N` or the equivalent `--num-speculative-tokens N`.
 - **External DFlash2:** use a matching DFlash2 draft checkpoint with `--draft-model`. If `--draft-model` is set, DFlash2 takes priority over MTP; `--num-speculative-tokens` optionally overrides the draft width (otherwise `block_size - 1` from the draft config is used).
@@ -382,6 +391,24 @@ candle-vllm --m /data/Qwen3.8-27B-FP8/ \
   --draft-model /data/Qwen3.8-27B-DFlash2-FP8/ \
   --num-speculative-tokens 7 --ui-server
 ```
+
+**Qwen4 with DFlash2**
+
+Both the FP8 and Unsloth GGUF versions of Qwen4-35B-A3B use the same [RadixArk DFlash2 draft](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2). Point `--draft-model` to the directory containing its `config.json` and safetensors weights. Choose one of the following commands.
+
+```bash
+# FP8
+candle-vllm --m /data/Qwen4-35B-A3B-FP8 --d 0 \
+  --draft-model /data/Qwen4-35B-A3B-Dflash2 --ui-server
+
+# Unsloth GGUF
+candle-vllm --f /data/qwen4_unsloth_gguf/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --d 0 \
+  --draft-model /data/Qwen4-35B-A3B-Dflash2 --ui-server
+```
+
+This draft proposes up to seven tokens per step. For a single request, CUDA graphs verify two, four or seven proposals based on draft confidence. Add `--num-speculative-tokens 4` to cap the draft at four. DFlash2 automatically disables prefix caching.
+
+[API request and benchmark](docs/speculative_decoding.md)
 
 ### 🌐 Multi-Node Inference
 

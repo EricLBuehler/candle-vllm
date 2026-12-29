@@ -8,6 +8,14 @@ pub enum NormX {
 }
 
 impl NormX {
+    #[cfg(feature = "metal-graph")]
+    pub(super) fn rms_parameters(&self) -> Option<(&Tensor, f32)> {
+        match self {
+            Self::Rms(_, _, Some(w), eps) => Some((w, *eps)),
+            _ => None,
+        }
+    }
+
     pub fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         let norm_dtype = match self {
             Self::Rms(_, dt, _, _) | Self::Layer(_, dt) => *dt,

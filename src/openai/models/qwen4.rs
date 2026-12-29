@@ -14,7 +14,7 @@ use crate::openai::models::layers::qwen4::{
     ple::PlePrefixState, Qwen4HyperConnection, Qwen4QSAAttention,
 };
 use crate::openai::models::layers::rotary_emb::ScalingRotaryEmbedding;
-use crate::openai::models::layers::VarBuilderX;
+use crate::openai::models::layers::{logit_rows, VarBuilderX};
 use crate::openai::models::linear::LinearX as Linear;
 use crate::openai::models::Config;
 use crate::openai::models::{resolve_qwen3_hybrid_config, MoEConfig, QwenMoEConfig};
@@ -255,7 +255,7 @@ impl Qwen4DecoderLayer {
                 comm.clone(),
                 config,
                 gdn_layer_idx,
-                false,
+                config.mtp_enabled,
             )?)
         };
 
@@ -375,6 +375,7 @@ impl Qwen4DecoderLayer {
         seq_slots: &Tensor,
         rotary_emb: &Arc<ScalingRotaryEmbedding>,
         use_prepared_ple: bool,
+        capture_attn_input: Option<&mut Vec<Tensor>>,
     ) -> Result<Tensor> {
         let use_prepared_ple = use_prepared_ple
             || input_metadata
@@ -386,7 +387,7 @@ impl Qwen4DecoderLayer {
         let ple_xs;
         let xs = if let Some(ple) = &self.ple {
             let ple_delta = if use_prepared_ple {
-                ple.forward_prepared(xs, seq_slots)?
+                ple.forward_prepared(xs, seq_slots, input_metadata.is_mtp_verify)?
             } else {
                 ple.forward(xs, input_ids, positions, input_metadata, seq_slots)?
             };
@@ -396,6 +397,9 @@ impl Qwen4DecoderLayer {
             xs
         };
         let (attn_input, attn_hc_state) = self.attn_hyper_connection.read(xs)?;
+        if let Some(taps) = capture_attn_input {
+            taps.push(attn_input.clone());
+        }
         let attn_output = match &self.attn {
             Qwen4AttnType::QSAAttention(qsa) => qsa.forward(
                 &attn_input,
@@ -477,6 +481,7 @@ pub struct Qwen4ForCausalLM {
     mamba_cache: RwLock<MambaCache>,
     // Shares the GDN prefix lifetime, including device eviction and CPU spill.
     ple_prefixes: RwLock<HashMap<u64, Vec<PlePrefixState>>>,
+    verify_taps: RwLock<Vec<(usize, Tensor)>>,
     device: Device,
     config: Config,
     dtype: DType,
@@ -485,8 +490,6 @@ pub struct Qwen4ForCausalLM {
     hc_hidden_size: usize,
     /// Pre-allocated hidden state buffer for MTP speculative decoding (graph-safe).
     pub mtp_hidden_buffer: std::sync::Mutex<Option<Tensor>>,
-    pub dflash_verify_hidden_buffers: std::sync::Mutex<Option<Vec<Tensor>>>,
-    pub dflash_target_layer_ids: std::sync::Mutex<Vec<usize>>,
 }
 
 impl Qwen4ForCausalLM {
@@ -866,6 +869,7 @@ impl Qwen4ForCausalLM {
             lm_head,
             mamba_cache: RwLock::new(mamba_cache),
             ple_prefixes: RwLock::new(HashMap::new()),
+            verify_taps: RwLock::new(Vec::new()),
             device: device.clone(),
             config: model_config,
             dtype,
@@ -873,8 +877,6 @@ impl Qwen4ForCausalLM {
             hc_count,
             hc_hidden_size,
             mtp_hidden_buffer: std::sync::Mutex::new(None),
-            dflash_verify_hidden_buffers: std::sync::Mutex::new(None),
-            dflash_target_layer_ids: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -895,51 +897,6 @@ impl Qwen4ForCausalLM {
         let guard = self.mtp_hidden_buffer.lock().ok()?;
         let buf = guard.as_ref()?;
         buf.get(0).ok()
-    }
-
-    pub fn preallocate_dflash_verify_buffers(
-        &self,
-        target_layer_ids: &[usize],
-        max_verify_len: usize,
-    ) -> Result<()> {
-        let buf_dtype =
-            if self.config.isq_quant.is_some() || self.config.higher_precision_required() {
-                DType::F32
-            } else {
-                self.dtype
-            };
-        let mut buffers = Vec::with_capacity(target_layer_ids.len());
-        for _ in target_layer_ids {
-            buffers.push(Tensor::zeros(
-                (max_verify_len, self.hc_hidden_size),
-                buf_dtype,
-                &self.device,
-            )?);
-        }
-        if let Ok(mut guard) = self.dflash_verify_hidden_buffers.lock() {
-            *guard = Some(buffers);
-        }
-        if let Ok(mut guard) = self.dflash_target_layer_ids.lock() {
-            *guard = target_layer_ids.to_vec();
-        }
-        Ok(())
-    }
-
-    pub fn take_dflash_verify_hiddens(&self, num_tokens: usize) -> Option<Vec<Tensor>> {
-        let ids = self.dflash_target_layer_ids.lock().ok()?;
-        let guard = self.dflash_verify_hidden_buffers.lock().ok()?;
-        let buffers = guard.as_ref()?;
-        if buffers.len() != ids.len() || num_tokens == 0 {
-            return None;
-        }
-        let mut out = Vec::with_capacity(buffers.len());
-        for buf in buffers {
-            if num_tokens > buf.dim(0).ok()? {
-                return None;
-            }
-            out.push(buf.narrow(0, 0, num_tokens).ok()?.contiguous().ok()?);
-        }
-        Some(out)
     }
 
     pub fn preallocate_mtp_hidden_buffer(&self, max_batch_size: usize) -> Result<()> {
@@ -1017,7 +974,7 @@ impl Qwen4ForCausalLM {
             positions,
             &seqlens,
             self.config.sliding_window,
-            input_metadata.is_prefill,
+            input_metadata.is_prefill && !input_metadata.is_mtp_verify,
         );
 
         let embed = if embeded_inputs {
@@ -1028,7 +985,7 @@ impl Qwen4ForCausalLM {
         let mut xs = self.expand_hc_hidden(&embed)?;
 
         if collect_layer_ids.is_some() {
-            *collected_layers = Some(vec![xs.clone()]);
+            *collected_layers = Some(Vec::new());
         }
 
         let mut kv_cache_idx = 0usize;
@@ -1048,6 +1005,11 @@ impl Qwen4ForCausalLM {
                 None
             };
 
+            // Layer N's DFlash tap is the mixed attention input of layer N+1.
+            // The raw residual carries hc_count streams, not a single hidden vector.
+            let capture = collected_layers
+                .as_mut()
+                .filter(|_| i > 0 && collect_layer_ids.is_some_and(|ids| ids.contains(&(i - 1))));
             xs = layer.forward(
                 &xs,
                 attention_mask.as_ref(),
@@ -1059,39 +1021,8 @@ impl Qwen4ForCausalLM {
                 &seq_slots,
                 &self.rotary_emb,
                 use_prepared_ple,
+                capture,
             )?;
-
-            if let (Some(layer_ids), Some(layers)) = (collect_layer_ids, collected_layers.as_mut())
-            {
-                if layer_ids.contains(&i) {
-                    layers.push(xs.clone());
-                }
-            }
-
-            if input_metadata.is_mtp_verify {
-                if let (Ok(ids), Ok(bufs)) = (
-                    self.dflash_target_layer_ids.lock(),
-                    self.dflash_verify_hidden_buffers.lock(),
-                ) {
-                    if let Some(buffers) = bufs.as_ref() {
-                        for (buf_idx, &layer_id) in ids.iter().enumerate() {
-                            if layer_id == i {
-                                if let Some(buf) = buffers.get(buf_idx) {
-                                    let n = xs.dim(0)?;
-                                    if n <= buf.dim(0).unwrap_or(0) {
-                                        if xs.dtype() != buf.dtype() {
-                                            buf.narrow(0, 0, n)?
-                                                .copy_(&xs.to_dtype(buf.dtype())?, 0)?;
-                                        } else {
-                                            buf.narrow(0, 0, n)?.copy_(&xs, 0)?;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
 
             if let (Some(pos_mask), Some(deepstacks)) = (visual_pos_masks, deepstack_visual_embeds)
             {
@@ -1102,28 +1033,22 @@ impl Qwen4ForCausalLM {
             }
         }
 
-        if collect_layer_ids.is_some() {
-            let logits_xs = if !seqlens.is_empty() {
-                let indices: Vec<_> = seqlens.iter().map(|x| x - 1).collect();
-                let batch = indices.len();
-                xs.index_select(&Tensor::from_vec(indices, (batch,), xs.device())?, 0)?
+        if let Some(ids) = collect_layer_ids {
+            // The last layer has no successor, so use the final mixer for its tap.
+            let logits_xs = if ids.last().is_some_and(|&id| id + 1 == self.layers.len()) {
+                let mixed = self.collapse_hc_hidden(&xs)?;
+                if let Some(taps) = collected_layers {
+                    taps.push(mixed.clone());
+                }
+                logit_rows(&mixed, &seqlens, input_metadata.is_mtp_verify)?
             } else {
-                xs
+                self.collapse_hc_hidden(&logit_rows(&xs, &seqlens, input_metadata.is_mtp_verify)?)?
             };
-            let logits_xs = self.collapse_hc_hidden(&logits_xs)?;
-            return if self.config.isq_quant.is_some() {
-                self.lm_head.forward(&logits_xs)
-            } else {
-                self.lm_head
-                    .forward(&logits_xs.to_dtype(self.dtype)?)?
-                    .to_dtype(DType::F32)
-            };
+            return self.forward_lm_head(&logits_xs);
         }
 
-        if !seqlens.is_empty() && !return_hidden {
-            let indices: Vec<_> = seqlens.iter().map(|x| x - 1 as u32).collect();
-            let batch = indices.len();
-            xs = xs.index_select(&Tensor::from_vec(indices, (batch,), xs.device())?, 0)?;
+        if !return_hidden {
+            xs = logit_rows(&xs, &seqlens, input_metadata.is_mtp_verify)?;
         }
 
         if return_hidden {
@@ -1171,6 +1096,55 @@ impl Qwen4ForCausalLM {
         )
     }
 
+    #[cfg(all(feature = "cuda", feature = "graph"))]
+    pub(crate) fn allocate_verify_taps(&self, ids: &[usize], width: usize) -> Result<()> {
+        let mut taps = self.verify_taps.write();
+        for &id in ids {
+            taps.push((
+                id,
+                Tensor::zeros((width, self.config.hidden_size), self.dtype, &self.device)?,
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "cuda", feature = "graph"))]
+    pub(crate) fn verify_hiddens(&self, width: usize) -> Result<Vec<Tensor>> {
+        self.verify_taps
+            .read()
+            .iter()
+            .map(|(_, t)| t.narrow(0, 0, width))
+            .collect()
+    }
+
+    #[cfg(all(feature = "cuda", feature = "graph"))]
+    pub(crate) fn prepare_verify_graph(
+        &self,
+        seq: usize,
+        tokens: &[u32],
+        start: usize,
+    ) -> Result<()> {
+        let slot = self.get_mamba_slots_for_sequences(&[seq])?[0];
+        for layer in &self.layers {
+            if let Some(ple) = &layer.ple {
+                ple.prepare_verify_graph(tokens, start, slot)?;
+            }
+            if let Qwen4AttnType::QSAAttention(qsa) = &layer.attn {
+                qsa.prepare_verify_graph(start)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "cuda", feature = "graph"))]
+    pub(crate) fn commit_graph_ple(&self, seq: usize, keep: usize) -> Result<()> {
+        let slot = self.get_mamba_slots_for_sequences(&[seq])?[0];
+        for ple in self.layers.iter().filter_map(|l| l.ple.as_ref()) {
+            ple.rollback_verify(slot, keep)?;
+        }
+        Ok(())
+    }
+
     /// CUDA graph decode entry point. PLE's host lookup has been prepared into
     /// stable device buffers before the graph is replayed.
     pub fn forward_graph(
@@ -1181,13 +1155,35 @@ impl Qwen4ForCausalLM {
         input_metadata: &InputMetadata,
         embeded_inputs: bool,
     ) -> Result<Tensor> {
+        if input_metadata.is_mtp_verify {
+            let taps = self.verify_taps.read();
+            let ids = taps.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+            let mut collected = None;
+            let logits = self.forward_inner(
+                input_ids,
+                positions,
+                kv_caches,
+                input_metadata,
+                embeded_inputs,
+                &None,
+                &None,
+                false,
+                Some(&ids),
+                &mut collected,
+                true,
+            )?;
+            let rows = collected.unwrap_or_default();
+            if rows.len() != taps.len() {
+                candle_core::bail!("Missing Qwen4 DFlash2 graph taps");
+            }
+            for ((_, dst), src) in taps.iter().zip(&rows) {
+                dst.narrow(0, 0, src.dim(0)?)?
+                    .copy_(&src.to_dtype(dst.dtype())?, 0)?;
+            }
+            return Ok(logits);
+        }
         if input_metadata.is_prefill {
             candle_core::bail!("Qwen4 graph entry point is only valid for decode");
-        }
-        if input_metadata.is_mtp_verify && self.layers.iter().any(|layer| layer.ple.is_some()) {
-            candle_core::bail!(
-                "Qwen4 PLE does not support MTP/DFlash verify steps yet; disable speculative decoding"
-            );
         }
         let mut none_layers = None;
         self.forward_inner(
@@ -1447,19 +1443,26 @@ impl Qwen4ForCausalLM {
         &self,
         seq_id: usize,
         keep_tokens: usize,
-        _snapshot_offset: usize,
+        snapshot_offset: usize,
     ) -> Result<bool> {
         let mut mamba_cache = self.mamba_cache.write();
 
-        let slots = mamba_cache
-            .get_slots_for_sequences(&[seq_id])?
-            .into_iter()
-            .map(|s| s as i64)
-            .collect::<Vec<_>>();
-        let seq_slots = Tensor::from_vec(slots, (1,), &self.device)?;
+        let slot = mamba_cache.get_slots_for_sequences(&[seq_id])?[0];
+        let seq_slots = Tensor::new(&[slot as i64], &self.device)?;
         for layer in &self.layers {
-            if let Qwen4AttnType::LinearAttention(gdn) = &layer.attn {
-                gdn.rollback_mtp_verify(&mut mamba_cache, &seq_slots, keep_tokens)?;
+            if let Some(ple) = &layer.ple {
+                ple.rollback_verify(slot, keep_tokens)?;
+            }
+            match &layer.attn {
+                Qwen4AttnType::LinearAttention(gdn) => gdn.rollback_mtp_verify_at(
+                    &mut mamba_cache,
+                    &seq_slots,
+                    keep_tokens,
+                    snapshot_offset,
+                )?,
+                Qwen4AttnType::QSAAttention(qsa) => {
+                    qsa.rollback_verify(slot, keep_tokens, snapshot_offset)?
+                }
             }
         }
         Ok(true)
@@ -1474,4 +1477,20 @@ impl Qwen4ForCausalLM {
     pub fn dtype(&self) -> DType {
         self.dtype
     }
+}
+
+#[test]
+fn dflash_verify_preserves_all_rows_for_acceptance_and_continuation() -> Result<()> {
+    use super::qwen3_5_mtp::verify_draft_greedy;
+    let logits = Tensor::new(&[[0f32, 1.], [1., 0.], [0., 1.], [1., 0.]], &Device::Cpu)?;
+    let prefill = logit_rows(&logits, &[2, 4], false)?;
+    assert_eq!(prefill.to_vec2::<f32>()?, [vec![1., 0.], vec![1., 0.]]);
+    let verify = logit_rows(&logits, &[4], true)?;
+    for (tokens, accepted, next) in [([0, 0, 1], 0, 1), ([1, 1, 1], 1, 0), ([1, 0, 1], 3, 0)] {
+        let result = verify_draft_greedy(&verify, &tokens)?;
+        assert_eq!(result.num_accepted, accepted);
+        assert_eq!(result.continuation_token, next);
+    }
+    assert_eq!(logit_rows(&logits, &[2, 2], true)?.dims(), &[4, 2]);
+    Ok(())
 }

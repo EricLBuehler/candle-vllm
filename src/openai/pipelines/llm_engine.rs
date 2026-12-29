@@ -548,9 +548,6 @@ impl LLMEngine {
         for (pipeline, _) in self.pipelines.values() {
             for &seq_id in seq_ids {
                 pipeline.release_sequence_state(seq_id);
-                if let Some(drafter) = pipeline.dflash_drafter.as_ref() {
-                    drafter.clear_seq_hidden(seq_id);
-                }
             }
         }
 
@@ -712,6 +709,97 @@ impl LLMEngine {
         }
         self.scheduler.reset_mamba_state();
         Ok(())
+    }
+
+    // Use the same metadata, hidden-state projection and verification as a
+    // request. No sampling, scheduler events or request statistics are produced.
+    #[cfg(feature = "metal")]
+    fn warmup_metal(&self) -> Result<()> {
+        use super::pipeline::LLMModel;
+        let (pipeline, cache) = self.get_pipeline(0).unwrap();
+        if !pipeline.has_dflash()
+            && !matches!(
+                pipeline.model,
+                LLMModel::Llama(_) | LLMModel::Qwen3_5(_) | LLMModel::Qwen4(_)
+            )
+        {
+            return Ok(());
+        }
+        let _inference = candle_core::InferenceMode::enter();
+        let width = pipeline
+            .dflash_drafter
+            .as_ref()
+            .map_or(1, |d| d.num_speculative_tokens + 1);
+        let size = self.cache_config.block_size;
+        let capacity = self.cache_config.num_gpu_blocks.unwrap_or_default() * size;
+        if capacity <= width {
+            return Ok(());
+        }
+        let prompt = (capacity - width).min(32);
+        let table = (0..(prompt + width).div_ceil(size) as u32).collect::<Vec<_>>();
+        let device = pipeline.device();
+        let seq_id = 0;
+        pipeline.ensure_mamba_slots_for_sequences(&[seq_id])?;
+        let run = || -> Result<()> {
+            let prefill_slots = Self::compute_mtp_slot_mappings(&table, 0, prompt, size)?;
+            let mut metadata =
+                self.build_mtp_metadata(0, device, seq_id, 0, &table, prefill_slots, prompt)?;
+            metadata.is_mtp_verify = false;
+            metadata.seqlens = Some(vec![prompt as u32]);
+            let tokens = Tensor::zeros(prompt, candle_core::DType::U32, device)?;
+            let positions = Tensor::arange(0i64, prompt as i64, device)?;
+            if let Some(draft) = &pipeline.dflash_drafter {
+                let (_, taps) = pipeline.forward_collecting_layers(
+                    tokens,
+                    &positions,
+                    Some(&cache.get_kv_cache()),
+                    &metadata,
+                    draft.target_layer_ids(),
+                )?;
+                let context = draft.project_layer_hiddens(&taps)?;
+                #[cfg(feature = "metal-graph")]
+                let _capture = crate::openai::models::layers::metal_graph::CaptureScope::enter();
+                let mut ids = vec![0];
+                ids.extend(pipeline.dflash_draft_tokens(seq_id, &context, 0)?);
+                self.verify_dflash_block(0, seq_id, prompt, &ids, &table)?;
+            } else {
+                pipeline.forward(
+                    tokens,
+                    &positions,
+                    Some(&cache.get_kv_cache()),
+                    &metadata,
+                    None,
+                )?;
+                let slots = Self::compute_mtp_slot_mappings(&table, prompt, 1, size)?;
+                let mut decode =
+                    self.build_mtp_metadata(0, device, seq_id, prompt, &table, slots, 1)?;
+                decode.is_prefill = false;
+                decode.is_mtp_verify = false;
+                decode.cu_seqlens_q = None;
+                decode.cu_seqlens_k = None;
+                decode.max_seqlen_q = 0;
+                decode.max_seqlen_k = 0;
+                #[cfg(feature = "metal-graph")]
+                let _capture = crate::openai::models::layers::metal_graph::CaptureScope::enter();
+                pipeline.forward(
+                    Tensor::new(&[0u32], device)?,
+                    &Tensor::new(&[prompt as i64], device)?,
+                    Some(&cache.get_kv_cache()),
+                    &decode,
+                    None,
+                )?;
+            }
+            device.synchronize()?;
+            #[cfg(feature = "metal-graph")]
+            info!(
+                "Captured Metal SwiGLU graphs: {}",
+                crate::openai::models::layers::metal_graph::CaptureScope::captured()
+            );
+            Ok(())
+        };
+        let result = run();
+        pipeline.release_sequence_state(seq_id);
+        result
     }
 
     #[allow(unused)]
@@ -956,7 +1044,7 @@ impl LLMEngine {
         let is_master_rank = DaemonManager::is_master_rank();
         #[cfg(not(feature = "nccl"))]
         let _is_master_rank = true;
-        #[cfg(all(feature = "cuda", feature = "graph"))]
+        #[cfg(any(feature = "metal", all(feature = "cuda", feature = "graph")))]
         let (graph_capture_tx, graph_capture_rx) = std::sync::mpsc::sync_channel(1);
 
         let _ = tokio::task::spawn_blocking(move || {
@@ -981,6 +1069,12 @@ impl LLMEngine {
                             return;
                         }
                     }
+                }
+                #[cfg(feature="metal")]
+                {
+                    let result=engine.read().warmup_metal();
+                    let _=graph_capture_tx.send(result.as_ref().map(|_|()).map_err(|e|format!("{e:?}")));
+                    if result.is_err(){return;}
                 }
                 #[cfg(feature = "nccl")]
                 if multi_process && !is_master_rank {
@@ -1087,12 +1181,12 @@ impl LLMEngine {
             });
         });
 
-        #[cfg(all(feature = "cuda", feature = "graph"))]
+        #[cfg(any(feature = "metal", all(feature = "cuda", feature = "graph")))]
         match graph_capture_rx.recv() {
             Ok(Ok(())) => {}
-            Ok(Err(err)) => candle_core::bail!("Unable to capture cuda graph {err}!"),
+            Ok(Err(err)) => candle_core::bail!("Model warmup failed: {err}"),
             Err(err) => candle_core::bail!(
-                "Failed to receive cuda graph warmup result from engine worker thread: {}",
+                "Failed to receive model warmup result from engine worker thread: {}",
                 err
             ),
         }
@@ -1319,7 +1413,9 @@ impl LLMEngine {
 
     #[cfg(feature = "flashinfer")]
     fn flashinfer_kv_params_for_rank(&self, rank: usize) -> Result<Option<FlashInferKvParams>> {
-        if self.config.needs_host_pages() || attention_rs::get_turboquant_mode().is_some() {
+        if !self.config.uses_flashinfer(self.num_shards)
+            || attention_rs::get_turboquant_mode().is_some()
+        {
             return Ok(None);
         }
         let (_, cache_engine) = self
@@ -1934,7 +2030,7 @@ impl LLMEngine {
         })
     }
 
-    fn append_dflash_prompt_context(
+    fn append_dflash_context(
         pipeline: &DefaultPipeline,
         metadata: &InputMetadata,
         layer_hiddens: &[Tensor],
@@ -1943,10 +2039,16 @@ impl LLMEngine {
             .dflash_drafter
             .as_ref()
             .ok_or_else(|| candle_core::Error::msg("missing DFlash2 drafter"))?;
-        let projected = drafter.project_layer_hiddens(layer_hiddens)?;
         let sequence_ids = metadata.sequence_ids.as_ref().ok_or_else(|| {
             candle_core::Error::msg("DFlash2 prompt metadata has no sequence ids")
         })?;
+        if !metadata.is_prefill {
+            let projected = drafter.project_layer_hiddens(layer_hiddens)?;
+            for (i, &id) in sequence_ids.iter().enumerate() {
+                drafter.append_context(id, &projected.narrow(0, i, 1)?)?;
+            }
+            return Ok(());
+        }
         let seqlens = metadata.seqlens.as_ref().ok_or_else(|| {
             candle_core::Error::msg("DFlash2 prompt metadata has no sequence lengths")
         })?;
@@ -1957,29 +2059,172 @@ impl LLMEngine {
                 seqlens.len()
             );
         }
-        let total_rows = projected.dim(0)?;
-        let mut offset = 0usize;
-        for (&seq_id, &seq_len) in sequence_ids.iter().zip(seqlens) {
-            let seq_len = seq_len as usize;
-            if seq_len > total_rows.saturating_sub(offset) {
-                candle_core::bail!(
-                    "DFlash2 prompt hidden rows are shorter than metadata: offset {}, length {}, rows {}",
-                    offset,
-                    seq_len,
-                    total_rows
-                );
-            }
-            drafter.append_context(seq_id, &projected.narrow(0, offset, seq_len)?)?;
-            offset += seq_len;
-        }
-        if offset != total_rows {
-            candle_core::bail!(
-                "DFlash2 prompt hidden rows ({}) do not match metadata rows ({})",
-                total_rows,
-                offset
-            );
+        // Candle-vllm packs prompt rows and stores cumulative query ends.
+        // Keep only the suffix the draft can attend to, including chunked prefill.
+        let rows = layer_hiddens
+            .first()
+            .ok_or_else(|| candle_core::Error::msg("Missing DFlash2 prompt taps"))?
+            .dim(0)?;
+        let spans = dflash_prompt_spans(seqlens, rows, drafter.context_window())?;
+        for (&seq_id, (start, len)) in sequence_ids.iter().zip(spans) {
+            let taps = layer_hiddens
+                .iter()
+                .map(|h| h.narrow(0, start, len))
+                .collect::<Result<Vec<_>>>()?;
+            drafter.append_context(seq_id, &drafter.project_layer_hiddens(&taps)?)?;
         }
         Ok(())
+    }
+
+    fn verify_dflash_block(
+        &self,
+        rank: usize,
+        id: usize,
+        start: usize,
+        ids: &[u32],
+        table: &[u32],
+    ) -> Result<(Tensor, Tensor)> {
+        let (pipeline, cache) = self.get_pipeline(rank).ok_or_else(|| {
+            candle_core::Error::msg(format!("Missing DFlash2 pipeline for rank {rank}"))
+        })?;
+        let device = pipeline.device();
+        let width = ids.len();
+        let slots =
+            Self::compute_mtp_slot_mappings(table, start, width, self.cache_config.block_size)?;
+        let positions = Tensor::arange(start as i64, (start + width) as i64, device)?;
+        let mut metadata = self.build_mtp_metadata(rank, device, id, start, table, slots, width)?;
+        metadata.seqlens = Some(vec![width as u32]);
+        pipeline.verify_existing_anchor(
+            id,
+            start,
+            ids,
+            &positions,
+            &metadata,
+            Some(&cache.get_kv_cache()),
+        )
+    }
+
+    // Prefill (or the preceding verify) has already sampled the last token.
+    // Its KV row has not been written yet. Verify it and the proposals in one pass.
+    fn try_dflash_block(
+        &self,
+        scheduled: &VecDeque<Arc<SequenceGroup>>,
+        rank: usize,
+    ) -> Result<Option<BatchExecution>> {
+        if !self.speculative_slots_reserved || scheduled.len() != 1 || scheduled[0].is_embedding {
+            return Ok(None);
+        }
+        let group = &scheduled[0];
+        let p = &group.sampling_params;
+        // History-dependent penalties need the committed history at each position.
+        if p.mcp_mode.is_some() || p.frequency_penalty != 0. || p.presence_penalty != 0. {
+            return Ok(None);
+        }
+        let (pipeline, _) = self.get_pipeline(rank).ok_or_else(|| {
+            candle_core::Error::msg(format!("Missing DFlash2 pipeline for rank {rank}"))
+        })?;
+        if !pipeline.uses_existing_anchor() {
+            return Ok(None);
+        }
+        let draft = pipeline.dflash_drafter.as_ref().unwrap();
+        let seq = Self::primary_sequence(group);
+        let (id, start, anchor, generated) = {
+            let seq = seq.deref();
+            if seq.is_prompt() {
+                return Ok(None);
+            }
+            (
+                seq.get_id(),
+                seq.get_len()
+                    .checked_sub(1)
+                    .ok_or_else(|| candle_core::Error::msg("Missing DFlash2 anchor token"))?,
+                seq.get_last_token_id(),
+                seq.get_len().saturating_sub(seq.get_prompt_len()),
+            )
+        };
+        if draft.disabled(id) || draft.probe(id) {
+            return Ok(None);
+        }
+        let Some(context) = draft.build_draft_context(id)? else {
+            return Ok(None);
+        };
+        let table = self
+            .scheduler
+            .block_engine
+            .block_tables
+            .get(&id)
+            .ok_or_else(|| candle_core::Error::msg("Missing DFlash2 block table"))?
+            .iter()
+            .map(|b| b.deref_mut().block_id as u32)
+            .collect::<Vec<_>>();
+        let device = pipeline.device();
+        let timer = std::time::Instant::now();
+        let _mode = set_linear_is_prefill(false);
+        #[cfg(feature = "nccl")]
+        if self.multi_process && self.num_shards > 1 {
+            self.send_dflash(MessageType::RunDFlashDraft { seq_id: id, anchor })?;
+        }
+        let proposals = pipeline.dflash_draft_tokens(id, &context, anchor)?;
+        if proposals.is_empty() {
+            candle_core::bail!("DFlash2 produced no proposals");
+        }
+        let draft_us = timer.elapsed().as_micros();
+        let mut ids = vec![anchor];
+        ids.extend_from_slice(&proposals);
+        #[cfg(feature = "nccl")]
+        if self.multi_process && self.num_shards > 1 {
+            self.send_dflash(MessageType::VerifyDFlashBlock {
+                seq_id: id,
+                start,
+                ids: ids.clone(),
+                table: table.clone(),
+            })?;
+        }
+        let (logits, projected) = self.verify_dflash_block(rank, id, start, &ids, &table)?;
+        if draft.profile {
+            device.synchronize()?;
+        }
+        let verify_us = timer.elapsed().as_micros() - draft_us;
+        let result = pipeline.sample_verified_block(&logits, group, &proposals)?;
+        #[cfg(feature = "nccl")]
+        if self.multi_process && self.num_shards > 1 {
+            self.send_dflash(MessageType::CommitDFlashBlock {
+                seq_id: id,
+                accepted: result.num_accepted,
+            })?;
+        }
+        pipeline.commit_dflash_block(id, &projected, result.num_accepted)?;
+        let mut output = result.accepted_tokens.clone();
+        output.push(result.continuation_token);
+        output.truncate(p.max_tokens.saturating_sub(generated));
+        let results = pipeline.tokens_to_results(&output, scheduled)?;
+        let elapsed = timer.elapsed().as_micros();
+        if draft.trace {
+            info!(
+                "DFlash2 seq={id} proposed={} accepted={} draft={draft_us}us verify={verify_us}us step={elapsed}us",
+                proposals.len(), result.num_accepted
+            );
+        }
+        draft.record_step(
+            id,
+            &result,
+            results.len(),
+            draft_us,
+            verify_us,
+            Some(elapsed),
+        );
+        crate::openai::models::qwen3_5_mtp::record_dflash_step(
+            proposals.len(),
+            result.num_accepted,
+            results.len(),
+        );
+        Ok(Some(BatchExecution {
+            logits,
+            is_prompt: false,
+            is_embedding: false,
+            model_name: pipeline.name().to_string(),
+            mtp_results: Some(results),
+        }))
     }
 
     fn execute_scheduled_batch(
@@ -1987,6 +2232,9 @@ impl LLMEngine {
         scheduled: &VecDeque<Arc<SequenceGroup>>,
         rank: usize,
     ) -> Result<BatchExecution> {
+        if let Some(batch) = engine.read().try_dflash_block(scheduled, rank)? {
+            return Ok(batch);
+        }
         let (
             pipeline_entry,
             tokens,
@@ -2011,6 +2259,7 @@ impl LLMEngine {
             let model_name = pipeline.name().to_string();
             let use_dflash = guard.speculative_slots_reserved
                 && pipeline.has_dflash()
+                && !pipeline.uses_existing_anchor()
                 && !is_prompt_request
                 && !is_embedding
                 && scheduled.len() == 1
@@ -2197,7 +2446,7 @@ impl LLMEngine {
                             })?;
 
                         let draft_tokens =
-                            pipeline.dflash_draft_tokens(&target_hidden, anchor_token)?;
+                            pipeline.dflash_draft_tokens(seq_id, &target_hidden, anchor_token)?;
                         if draft_tokens.is_empty() {
                             mtp_results = Some(anchor_result);
                             return Ok(Tensor::zeros(
@@ -2229,6 +2478,14 @@ impl LLMEngine {
                                 &all_logits,
                                 &draft_tokens,
                             )?;
+                        drafter.record_step(
+                            seq_id,
+                            &verify_result,
+                            verify_result.num_accepted + 2,
+                            0,
+                            0,
+                            None,
+                        );
                         crate::openai::models::qwen3_5_mtp::dflash_stats_update(
                             verify_result.num_proposed,
                             verify_result.num_accepted,
@@ -2433,7 +2690,16 @@ impl LLMEngine {
                         )?)
                     }
                 }
-            } else if pipeline.has_dflash() && metadata.is_prefill && !is_embedding {
+            } else if pipeline.has_dflash()
+                && !is_embedding
+                && (metadata.is_prefill
+                    || pipeline.uses_existing_anchor()
+                        && !metadata.sequence_ids.as_ref().is_some_and(|ids| {
+                            ids.iter()
+                                .all(|&id| pipeline.dflash_drafter.as_ref().unwrap().disabled(id))
+                        }))
+            {
+                let started = std::time::Instant::now();
                 if images.is_some() {
                     candle_core::bail!(
                         "DFlash2 prompt context collection does not support multimodal image batches"
@@ -2451,7 +2717,15 @@ impl LLMEngine {
                     &metadata,
                     drafter.target_layer_ids(),
                 )?;
-                Self::append_dflash_prompt_context(pipeline, &metadata, &layer_hiddens)?;
+                Self::append_dflash_context(pipeline, &metadata, &layer_hiddens)?;
+                if !metadata.is_prefill {
+                    for &id in metadata.sequence_ids.as_deref().unwrap_or_default() {
+                        if drafter.probe(id) {
+                            pipeline.device().synchronize()?;
+                            drafter.record_probe(id, started.elapsed().as_micros());
+                        }
+                    }
+                }
                 Ok(logits)
             } else if is_embedding {
                 pipeline.forward_embedding(
@@ -2859,10 +3133,15 @@ impl LLMEngine {
                                 .iter()
                                 .map(|x| x.token.try_into().unwrap())
                                 .collect::<Vec<_>>();
-                            let data = pipeline
-                                .tokenizer()
-                                .decode(&data, group.sampling_params.skip_special_tokens)
-                                .unwrap();
+                            let data = if group.sampling_params.skip_special_tokens {
+                                crate::openai::conversation::default_conversation::decode_chat_output(
+                                    pipeline.tokenizer(),
+                                    &data,
+                                )
+                            } else {
+                                pipeline.tokenizer().decode(&data, false)
+                            }
+                            .unwrap();
                             (Some(data), None)
                         };
 
@@ -3115,4 +3394,33 @@ impl LLMEngine {
     pub fn get_num_cached_tokens_for_seq(&self, seq_id: usize) -> Option<usize> {
         self.scheduler.get_num_cached_tokens_for_seq(seq_id)
     }
+}
+
+fn dflash_prompt_spans(ends: &[u32], rows: usize, window: usize) -> Result<Vec<(usize, usize)>> {
+    let mut offset = 0;
+    let mut spans = Vec::with_capacity(ends.len());
+    for &end in ends {
+        let end = end as usize;
+        if end <= offset || end > rows {
+            candle_core::bail!("Invalid DFlash2 prompt range {offset}..{end} for {rows} rows");
+        }
+        let keep = (end - offset).min(window);
+        spans.push((end - keep, keep));
+        offset = end;
+    }
+    if offset != rows {
+        candle_core::bail!("DFlash2 prompt has {rows} rows but metadata ends at {offset}");
+    }
+    Ok(spans)
+}
+
+#[test]
+fn dflash_prompt_windows_do_not_overlap_sequences() -> Result<()> {
+    assert_eq!(
+        dflash_prompt_spans(&[26, 52, 75], 75, 24)?,
+        vec![(2, 24), (28, 24), (52, 23)]
+    );
+    assert!(dflash_prompt_spans(&[26, 25], 25, 24).is_err());
+    assert!(dflash_prompt_spans(&[26, 52], 75, 24).is_err());
+    Ok(())
 }

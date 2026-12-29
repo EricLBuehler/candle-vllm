@@ -28,6 +28,7 @@ use crate::openai::distributed::shard;
 use attention_rs::gguf_linear::gguf_iq_matmul;
 #[cfg(feature = "cuda")]
 use attention_rs::gguf_linear::gguf_matmul;
+#[cfg(feature = "cuda")]
 use attention_rs::gguf_linear::is_iq_gguf_dtype;
 #[cfg(feature = "cuda")]
 use attention_rs::gguf_linear::is_native_gguf_dtype;
@@ -85,6 +86,14 @@ fn gguf_fp8_prefill() -> bool {
 /// native IQ path used by `QLinear`, which is important for CUDA graph
 /// capture because the fallback dequantizes the IQ tensor on every forward.
 pub fn qmatmul_forward(linear: &QMatMul, x: &Tensor) -> Result<Tensor> {
+    #[cfg(feature = "metal-kernels")]
+    if let QMatMul::QTensor(weight) = linear {
+        if x.device().is_metal() {
+            if let Some(out) = attention_rs::metal_mm8::try_gguf_projection(x, weight)? {
+                return Ok(out);
+            }
+        }
+    }
     #[cfg(feature = "cuda")]
     if let QMatMul::QTensor(weight) = linear {
         let logical_rows = x.elem_count() / x.dim(candle_core::D::Minus1)?;
@@ -184,6 +193,12 @@ impl Linear {
 //Remember use this linear layer throughout all of the models
 impl Module for Linear {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "metal-kernels")]
+        if self.bias.is_none() && x.device().is_metal() && x.dtype() == DType::BF16 {
+            if let Some(out) = attention_rs::metal_mm8::try_bf16_mm8(x, &self.weight)? {
+                return Ok(out);
+            }
+        }
         let w = match *x.dims() {
             [b1, seq_len, _, _] => {
                 if seq_len > 1 {
@@ -490,6 +505,13 @@ pub struct QLinear {
 }
 
 impl QLinear {
+    #[cfg(feature = "metal-graph")]
+    pub(crate) fn graph_weight(&self) -> Option<&QTensor> {
+        match &self.inner {
+            QMatMul::QTensor(w) if self.bias.is_none() && !self.transposed_weight => Some(w),
+            _ => None,
+        }
+    }
     fn ggml_dtype_from_str(quant: &str) -> quantized::GgmlDType {
         use quantized::GgmlDType;
         match quant.to_lowercase().as_str() {

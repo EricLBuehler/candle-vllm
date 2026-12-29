@@ -32,12 +32,46 @@ enum GateUpProjection {
 }
 
 pub struct Mlp {
+    #[cfg(feature = "metal-graph")]
+    graph: super::metal_graph::MlpGraph,
     gate_up_proj: GateUpProjection,
     down_proj: TensorParallelRowLinear,
     act_fn: candle_nn::Activation,
 }
 
 impl Mlp {
+    #[cfg(feature = "metal-graph")]
+    pub(crate) fn captured_mlp(
+        &self,
+        x: &Tensor,
+    ) -> Option<parking_lot::MutexGuard<'_, attention_rs::metal_mlp::SwiGluGraph>> {
+        if !matches!(self.act_fn, candle_nn::Activation::Silu) {
+            return None;
+        }
+        let GateUpProjection::Packed(gate) = &self.gate_up_proj else {
+            return None;
+        };
+        self.graph.get(x, gate, &self.down_proj)
+    }
+
+    /// The normalized input and down projection are private to this block.
+    /// A captured implementation can bind them directly to persistent slots.
+    pub(crate) fn forward_residual(
+        &self,
+        x: &Tensor,
+        residual: &Tensor,
+        norm: &super::others::NormX,
+    ) -> Result<Tensor> {
+        #[cfg(feature = "metal-graph")]
+        if let Some((weight, eps)) = norm.rms_parameters() {
+            if let Some(mut graph) = self.captured_mlp(x) {
+                return graph.replay_residual(x, residual, weight, eps);
+            }
+        }
+        let (xs, sum) = norm.forward_add(x, residual)?;
+        sum + self.forward(&xs)?
+    }
+
     /// Apply a sigmoid output gate to a shared expert.
     pub(crate) fn forward_gated(
         &self,
@@ -64,6 +98,8 @@ impl Mlp {
         act_fn: candle_nn::Activation,
     ) -> Self {
         Self {
+            #[cfg(feature = "metal-graph")]
+            graph: Default::default(),
             gate_up_proj: GateUpProjection::Packed(gate_up),
             down_proj,
             act_fn,
@@ -77,6 +113,8 @@ impl Mlp {
         act_fn: candle_nn::Activation,
     ) -> Self {
         Self {
+            #[cfg(feature = "metal-graph")]
+            graph: Default::default(),
             gate_up_proj: GateUpProjection::Separate { gate_proj, up_proj },
             down_proj,
             act_fn,
@@ -619,6 +657,8 @@ impl Mlp {
             &cfg.quantization_config,
         )?;
         Ok(Self {
+            #[cfg(feature = "metal-graph")]
+            graph: Default::default(),
             gate_up_proj,
             down_proj,
             act_fn: cfg.hidden_act.unwrap(),

@@ -260,6 +260,17 @@ pub struct MergedParallelColumnLinear {
 }
 
 impl MergedParallelColumnLinear {
+    #[cfg(feature = "metal-graph")]
+    pub(super) fn graph_projection(&self) -> Option<(&LinearX, usize)> {
+        let [projection] = self.linears.as_slice() else {
+            return None;
+        };
+        let [gate, up] = self.output_splits.as_deref()? else {
+            return None;
+        };
+        (gate == up && projection.bias.is_none() && self.biases.iter().all(Option::is_none))
+            .then_some((&projection.linear, *gate))
+    }
     /// Load FP8 gate_up_proj with proper sharding for tensor parallelism.
     /// This function loads the packed gate_up weight and splits it into gate and up projections.
     pub fn load_fp8_gate_up_merged(
@@ -690,6 +701,14 @@ impl CustomOp1 for AllReduce {
 }
 
 impl TensorParallelRowLinear {
+    #[cfg(feature = "metal-graph")]
+    pub(super) fn graph_projection(&self) -> Option<&LinearX> {
+        #[cfg(feature = "nccl")]
+        if self.all_reduce.is_some() {
+            return None;
+        }
+        self.bias.is_none().then_some(&self.linear)
+    }
     /// A fused local projection may only replace the standard calls when
     /// there is no bias or collective left to apply before the output gate.
     #[cfg(feature = "cuda")]
@@ -1752,10 +1771,24 @@ impl VocabParallelLinear {
         dtype: DType,
     ) -> Result<Self> {
         use crate::openai::models::linear::QLinear;
+        // A GGUF output head may be dense even when the decoder is quantized.
+        // Metal's quantized matmul expects packed blocks. Expand dense heads once.
+        let projection = |ws: Arc<QTensor>| -> Result<QLinear> {
+            if vb.device().is_metal()
+                && matches!(
+                    ws.dtype(),
+                    GgmlDType::F16 | GgmlDType::BF16 | GgmlDType::F32
+                )
+            {
+                Ok(QLinear::from_parts(ws.dequantize(vb.device())?, None))
+            } else {
+                Ok(QLinear::from_arc_qtensor(ws, dtype))
+            }
+        };
         let world_size = comm.world_size();
         if world_size <= 1 {
             let ws = vb.get_no_shape(tensor_name)?;
-            let qlinear = QLinear::from_arc_qtensor(ws, dtype);
+            let qlinear = projection(ws)?;
             return Ok(Self {
                 linear: LinearX::QLinear(qlinear),
                 #[cfg(feature = "nccl")]
@@ -1786,7 +1819,7 @@ impl VocabParallelLinear {
         } else {
             ws
         };
-        let qlinear = QLinear::from_arc_qtensor(ws, dtype);
+        let qlinear = projection(ws)?;
         let linear = LinearX::QLinear(qlinear);
 
         #[cfg(feature = "nccl")]

@@ -228,11 +228,22 @@ impl SharedExpert {
         let gate = self.gate.forward(x)?;
         let up = self.up.forward(x)?;
         let activated = if self.limit > 0. {
-            attention_rs::deepseek_v4::clipped_swiglu(
-                &gate.contiguous()?,
-                &up.contiguous()?,
-                self.limit,
-            )?
+            #[cfg(feature = "cuda")]
+            if x.device().is_cuda()
+                && x.dtype() == DType::BF16
+                && gate.dtype() == DType::BF16
+                && up.dtype() == DType::BF16
+            {
+                let activated = attention_rs::deepseek_v4::clipped_swiglu(
+                    &gate.contiguous()?,
+                    &up.contiguous()?,
+                    self.limit,
+                )?;
+                return self.down.forward(&activated);
+            }
+            let gate = gate.to_dtype(DType::F32)?.minimum(self.limit)?;
+            let up = up.to_dtype(DType::F32)?.clamp(-self.limit, self.limit)?;
+            (candle_nn::ops::silu(&gate)? * up)?.to_dtype(x.dtype())?
         } else {
             (gate.silu()? * up)?
         };

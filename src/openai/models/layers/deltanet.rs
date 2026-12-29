@@ -54,6 +54,8 @@ pub(in crate::openai::models) struct GdnWeights {
 }
 
 pub struct GatedDeltaNet {
+    #[cfg(feature = "cuda")]
+    qwen4_verify: bool,
     projection: GdnProjection,
     out_proj: TensorParallelRowLinear,
     conv_weight: Tensor,
@@ -742,6 +744,12 @@ impl GatedDeltaNet {
         };
 
         Ok(Self {
+            #[cfg(feature = "cuda")]
+            qwen4_verify: mtp_enabled
+                && config.architectures.as_ref().is_some_and(|a| {
+                    a.iter()
+                        .any(|name| crate::openai::models::qwen4::is_qwen4_arch_name(name))
+                }),
             projection,
             out_proj,
             conv_weight,
@@ -808,7 +816,33 @@ impl GatedDeltaNet {
         }
         let mixed_qkv = qkv;
 
-        let (kv_conv, prefill_conv_state) = if is_prefill {
+        #[cfg(feature = "cuda")]
+        let fast_verify =
+            self.qwen4_verify && input_metadata.is_mtp_verify && is_prefill && slot_count == 1;
+        #[cfg(feature = "metal-kernels")]
+        let fast_verify = input_metadata.is_mtp_verify && is_prefill && slot_count == 1;
+        #[cfg(any(feature = "cuda", feature = "metal-kernels"))]
+        let fast_conv = if fast_verify && self.conv_bias.is_none() {
+            let snapshots = self
+                .conv_mtp_state
+                .as_ref()
+                .ok_or_else(|| candle_core::Error::msg("Missing convolution snapshots"))?
+                .narrow(0, 0, token_count)?;
+            gdn::verify::conv(
+                &mixed_qkv,
+                &self.conv_weight,
+                mamba_cache.conv_state_mut(self.gdn_layer_idx),
+                seq_slots,
+                &snapshots,
+            )?
+        } else {
+            None
+        };
+        #[cfg(not(any(feature = "cuda", feature = "metal-kernels")))]
+        let fast_conv = None;
+        let (kv_conv, prefill_conv_state) = if let Some(out) = fast_conv {
+            (out, None)
+        } else if is_prefill {
             let mut conv_state = mamba_cache.get_batch_conv_state(self.gdn_layer_idx, seq_slots)?;
             let cu_seqlens = input_metadata
                 .cu_seqlens_q
@@ -934,8 +968,28 @@ impl GatedDeltaNet {
                 None
             };
             if self.num_k_heads != self.num_v_heads {
-                if let Some(output) = flashinfer_result {
-                    output
+                #[cfg(feature = "cuda")]
+                let fast_delta = if fast_verify {
+                    gdn::verify::delta(
+                        &q,
+                        &k,
+                        &v,
+                        &g,
+                        &beta,
+                        global_state,
+                        seq_slots,
+                        self.scale as f32,
+                        recurrent_snapshots.as_ref().ok_or_else(|| {
+                            candle_core::Error::msg("Missing Qwen4 recurrent snapshots")
+                        })?,
+                    )?
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "cuda"))]
+                let fast_delta = None;
+                if let Some(out) = fast_delta.or(flashinfer_result) {
+                    out
                 } else {
                     gdn::gated_delta_rule_recurrence_varlen_gqa(
                         &q,
@@ -993,10 +1047,19 @@ impl GatedDeltaNet {
         seq_slots: &Tensor,
         keep_tokens: usize,
     ) -> Result<()> {
+        self.rollback_mtp_verify_at(mamba_cache, seq_slots, keep_tokens, 0)
+    }
+    pub fn rollback_mtp_verify_at(
+        &self,
+        mamba_cache: &mut MambaCache,
+        seq_slots: &Tensor,
+        keep_tokens: usize,
+        snapshot_offset: usize,
+    ) -> Result<()> {
         if keep_tokens == 0 {
             return Ok(());
         }
-        let idx = keep_tokens - 1;
+        let idx = snapshot_offset + keep_tokens - 1;
         let conv_mtp_state = self.conv_mtp_state.as_ref().ok_or_else(|| {
             candle_core::Error::Msg(format!(
                 "Missing MTP conv snapshot buffer for GDN layer {} rollback",

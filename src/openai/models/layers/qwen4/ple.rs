@@ -31,6 +31,7 @@ use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::{Linear, Module};
 use memmap2::Mmap;
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -558,7 +559,15 @@ impl PleTable {
 // PLE layer
 // =============================================================================
 
+// Each retained prefix is a sliding window into the old state + verify rows.
+struct PleVerifyHistory {
+    tokens: Vec<i64>,
+    conv: Option<Tensor>,
+}
+
 struct PleState {
+    verify: HashMap<usize, PleVerifyHistory>,
+    graph_conv: Option<Tensor>,
     conv_state: Tensor, // [capacity, state_len, C]
     ctx: Vec<Vec<i64>>, // last ngram_size-1 tokens per slot
     ctx_valid: Vec<bool>,
@@ -571,6 +580,30 @@ pub(crate) struct PlePrefixState {
 }
 
 impl PleState {
+    fn rollback_verify(&mut self, slot: usize, keep: usize) -> Result<()> {
+        let history = self.verify.remove(&slot).ok_or_else(|| {
+            candle_core::Error::Msg(format!("Missing Qwen4 PLE verify history for slot {slot}"))
+        })?;
+        let conv = history.conv.ok_or_else(|| {
+            candle_core::Error::Msg("Missing Qwen4 PLE verify convolution".into())
+        })?;
+        let ctx_len = self.ctx[slot].len();
+        let state_len = self.conv_state.dim(1)?;
+        if keep > history.tokens.len().saturating_sub(ctx_len) {
+            candle_core::bail!("Qwen4 PLE verify prefix out of bounds");
+        }
+        self.restore(
+            slot,
+            &PlePrefixState {
+                ctx: history.tokens[keep..keep + ctx_len].to_vec(),
+                conv_state: conv
+                    .narrow(0, keep, state_len)?
+                    .force_contiguous()?
+                    .unsqueeze(0)?,
+            },
+        )
+    }
+
     fn snapshot(&self, slot: usize) -> Result<PlePrefixState> {
         if !self.ctx_valid.get(slot).copied().unwrap_or(false) {
             candle_core::bail!("Missing Qwen4 PLE history for slot {slot}");
@@ -924,6 +957,8 @@ impl Qwen4Ple {
             dilation,
             state_len,
             state: Mutex::new(PleState {
+                verify: HashMap::new(),
+                graph_conv: None,
                 conv_state: Tensor::zeros(
                     (QWEN4_PLE_GRAPH_MAX_BATCH, state_len, hc_hidden),
                     dtype,
@@ -983,6 +1018,7 @@ impl Qwen4Ple {
         positions: &[i64],
         slots: &[usize],
         req_lens: &[usize],
+        verify: bool,
     ) -> Result<Vec<f32>> {
         let num_tokens = ids.len();
         if positions.len() != num_tokens
@@ -1005,6 +1041,7 @@ impl Qwen4Ple {
         let max_slot = slots.iter().copied().max().unwrap_or(0);
         self.ensure_capacity(&mut st, max_slot + 1)?;
 
+        st.verify.clear();
         let mut row_ids = Vec::with_capacity(num_tokens * self.ngram_heads);
         let mut offset = 0usize;
         for (r, &len) in req_lens.iter().enumerate() {
@@ -1024,10 +1061,21 @@ impl Qwen4Ple {
                 let keep = self.ngram_size - 1;
                 st.ctx[slot] = hist[hist.len() - keep..].to_vec();
                 st.ctx_valid[slot] = true;
+                if verify {
+                    st.verify.insert(
+                        slot,
+                        PleVerifyHistory {
+                            tokens: hist,
+                            conv: None,
+                        },
+                    );
+                }
                 if fresh {
                     let c = self.hc_count * self.hidden_size;
                     let zeros = Tensor::zeros((1, self.state_len, c), self.dtype, &self.device)?;
-                    st.conv_state.copy_(&zeros, slot * self.state_len * c)?;
+                    st.conv_state
+                        .narrow(0, 0, 1)?
+                        .copy_(&zeros, slot * self.state_len * c)?;
                 }
             }
             offset += len;
@@ -1061,12 +1109,40 @@ impl Qwen4Ple {
         }
         let ids = input_ids.iter().map(|&id| id as i64).collect::<Vec<_>>();
         let req_lens = vec![1; input_ids.len()];
-        let embedding = self.prepare_embedding_rows(&ids, positions, slots, &req_lens)?;
+        let embedding = self.prepare_embedding_rows(&ids, positions, slots, &req_lens, false)?;
         let host = Tensor::from_vec(embedding, (input_ids.len(), self.embed_dim), &Device::Cpu)?;
         let device = host.to_device(&self.device)?.to_dtype(self.dtype)?;
         self.graph_embedding
             .narrow(0, 0, input_ids.len())?
             .copy_(&device, 0)?;
+        Ok(())
+    }
+
+    #[cfg(all(feature = "cuda", feature = "graph"))]
+    pub(crate) fn prepare_verify_graph(
+        &self,
+        tokens: &[u32],
+        start: usize,
+        slot: usize,
+    ) -> Result<()> {
+        let ids = tokens.iter().map(|&id| i64::from(id)).collect::<Vec<_>>();
+        let pos = (start as i64..(start + ids.len()) as i64).collect::<Vec<_>>();
+        let rows = self.prepare_embedding_rows(&ids, &pos, &[slot], &[ids.len()], true)?;
+        let emb = Tensor::from_vec(rows, (ids.len(), self.embed_dim), &Device::Cpu)?
+            .to_device(&self.device)?
+            .to_dtype(self.dtype)?;
+        self.graph_embedding
+            .narrow(0, 0, ids.len())?
+            .copy_(&emb, 0)?;
+        let mut st = self.state.lock().unwrap();
+        let conv = st
+            .graph_conv
+            .clone()
+            .ok_or_else(|| candle_core::Error::Msg("Missing PLE graph convolution".into()))?;
+        st.verify
+            .get_mut(&slot)
+            .ok_or_else(|| candle_core::Error::Msg("Missing PLE graph history".into()))?
+            .conv = Some(conv);
         Ok(())
     }
 
@@ -1160,12 +1236,13 @@ impl Qwen4Ple {
         conv_input: &Tensor,
         req_lens: &[usize],
         slots: &[usize],
+        graph_slots: Option<&Tensor>,
     ) -> Result<Tensor> {
         let c = self.hc_count * self.hidden_size;
         let k = self.conv_weight.dim(1)?;
         let dil = self.dilation;
         let state_len = self.state_len;
-        let st = self
+        let mut st = self
             .state
             .lock()
             .map_err(|e| candle_core::Error::wrap(format!("PLE state lock poisoned: {e}")))?;
@@ -1175,8 +1252,26 @@ impl Qwen4Ple {
         for (r, &len) in req_lens.iter().enumerate() {
             let slot = slots[r];
             let x = conv_input.narrow(0, offset, len)?; // [L, C]
-            let state = st.conv_state.narrow(0, slot, 1)?.squeeze(0)?; // [state_len, C]
+            let state = match graph_slots {
+                Some(mapping) => st.conv_state.index_select(mapping, 0)?,
+                None => st.conv_state.narrow(0, slot, 1)?,
+            }
+            .squeeze(0)?; // [state_len, C]
             let xfull = Tensor::cat(&[&state, &x], 0)?; // [state_len + L, C]
+            if graph_slots.is_some() {
+                // Allocated by graph warmup. Commit the selected window after replay,
+                // once the host knows how many proposals matched.
+                if st.graph_conv.is_none() {
+                    st.graph_conv = Some(xfull.zeros_like()?);
+                }
+                st.graph_conv
+                    .as_ref()
+                    .unwrap()
+                    .narrow(0, 0, xfull.dim(0)?)?
+                    .copy_(&xfull, 0)?;
+            } else if let Some(history) = st.verify.get_mut(&slot) {
+                history.conv = Some(xfull.clone());
+            }
             let xfull = xfull.to_dtype(DType::F32)?;
             let mut acc: Option<Tensor> = None;
             for kk in 0..k {
@@ -1193,14 +1288,17 @@ impl Qwen4Ple {
             let conv = acc.to_dtype(self.dtype)?.to_dtype(DType::F32)?;
             let y = (conv.clone() * candle_nn::ops::sigmoid(&conv)?)?.to_dtype(self.dtype)?;
             outs.push(y);
+            if graph_slots.is_some() {
+                continue;
+            }
             // Write back the last state_len inputs as the new state.
             let new_state = xfull.narrow(0, len, state_len)?.to_dtype(self.dtype)?;
-            // NOTE: this candle fork's `copy_` takes the shape/offset from the
-            // *destination* layout, so a narrowed dst with a nonzero start
-            // offset would read the src out of bounds. Copy into the full
-            // state tensor with an explicit element offset instead.
-            st.conv_state
-                .copy_(&new_state.unsqueeze(0)?, slot * state_len * c)?;
+            // copy_ reads the destination layout from the source. Restrict
+            // the copy to one slot and materialize any offset in the input.
+            st.conv_state.narrow(0, 0, 1)?.copy_(
+                &new_state.force_contiguous()?.unsqueeze(0)?,
+                slot * state_len * c,
+            )?;
             offset += len;
         }
         Tensor::cat(&outs, 0)
@@ -1239,7 +1337,9 @@ impl Qwen4Ple {
         let value = self.value_proj.forward(emb)?;
         let (gated, conv_input) = self.gate(&key, &value, xs)?;
         let conv_out = match prefill_layout {
-            Some((req_lens, host_slots)) => self.short_conv(&conv_input, req_lens, host_slots)?,
+            Some((req_lens, host_slots)) => {
+                self.short_conv(&conv_input, req_lens, host_slots, None)?
+            }
             None => {
                 // Eager and CUDA-graph decode share the same slot-indexed CUDA
                 // kernel so their PLE state updates follow identical semantics.
@@ -1247,6 +1347,13 @@ impl Qwen4Ple {
             }
         };
         gated + conv_out
+    }
+
+    pub(crate) fn rollback_verify(&self, slot: usize, keep: usize) -> Result<()> {
+        self.state
+            .lock()
+            .map_err(|e| candle_core::Error::wrap(format!("PLE state lock poisoned: {e}")))?
+            .rollback_verify(slot, keep)
     }
 
     pub(crate) fn capture_prefix(&self, slot: usize) -> Result<PlePrefixState> {
@@ -1270,11 +1377,16 @@ impl Qwen4Ple {
             .state
             .lock()
             .map_err(|e| candle_core::Error::wrap(format!("PLE state lock poisoned: {e}")))?;
-        st.conv_state.zero_()?;
+        if st.conv_state.device().is_cuda() {
+            st.conv_state.zero_()?;
+        } else {
+            st.conv_state = st.conv_state.zeros_like()?;
+        }
         for ctx in &mut st.ctx {
             ctx.fill(self.eos_token_id);
         }
         st.ctx_valid.fill(false);
+        st.verify.clear();
         Ok(())
     }
 
@@ -1297,9 +1409,11 @@ impl Qwen4Ple {
             st.conv_state.device(),
         )?;
         st.conv_state
+            .narrow(0, 0, 1)?
             .copy_(&zero_state, slot * self.state_len * channels)?;
         st.ctx[slot].fill(self.eos_token_id);
         st.ctx_valid[slot] = false;
+        st.verify.remove(&slot);
         Ok(())
     }
 
@@ -1315,11 +1429,6 @@ impl Qwen4Ple {
         let num_tokens = xs.dim(0)?;
         if num_tokens == 0 {
             return Tensor::zeros_like(xs);
-        }
-        if input_metadata.is_mtp_verify {
-            candle_core::bail!(
-                "Qwen4 PLE does not support MTP/DFlash verify steps yet; disable speculative decoding"
-            );
         }
 
         let ids: Vec<i64> = match input_ids.dtype() {
@@ -1354,7 +1463,16 @@ impl Qwen4Ple {
         };
 
         // Per-request token counts in this (flattened) forward pass.
-        let req_lens: Vec<usize> = if input_metadata.is_prefill {
+        let req_lens: Vec<usize> = if input_metadata.is_mtp_verify {
+            // Packed verification carries individual lengths, unlike ordinary prefill.
+            input_metadata
+                .seqlens
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|&n| n as usize)
+                .collect()
+        } else if input_metadata.is_prefill {
             // Prefill `seqlens` holds cumulative end offsets per request.
             let cum = input_metadata.seqlens.clone().unwrap_or_default();
             let mut lens = Vec::with_capacity(cum.len());
@@ -1374,7 +1492,13 @@ impl Qwen4Ple {
             );
         }
 
-        let emb = self.prepare_embedding_rows(&ids, &pos, &slots, &req_lens)?;
+        let emb = self.prepare_embedding_rows(
+            &ids,
+            &pos,
+            &slots,
+            &req_lens,
+            input_metadata.is_mtp_verify,
+        )?;
 
         let emb = Tensor::from_vec(emb, (num_tokens, self.embed_dim), &Device::Cpu)?
             .to_device(&self.device)?
@@ -1392,7 +1516,12 @@ impl Qwen4Ple {
     /// Decode path for a host-prepared PLE embedding. CUDA graph setup fills
     /// this stable device buffer before replay; both graph and eager decode
     /// use the same slot-indexed CUDA convolution in `forward_from_embedding`.
-    pub fn forward_prepared(&self, xs: &Tensor, seq_slots: &Tensor) -> Result<Tensor> {
+    pub fn forward_prepared(
+        &self,
+        xs: &Tensor,
+        seq_slots: &Tensor,
+        verify: bool,
+    ) -> Result<Tensor> {
         let num_tokens = xs.dim(0)?;
         if num_tokens == 0 {
             return Tensor::zeros_like(xs);
@@ -1405,6 +1534,14 @@ impl Qwen4Ple {
             );
         }
         let emb = self.graph_embedding.narrow(0, 0, num_tokens)?;
+        if verify {
+            let (gated, conv_input) = self.gate(
+                &self.key_proj.forward(&emb)?,
+                &self.value_proj.forward(&emb)?,
+                xs,
+            )?;
+            return gated + self.short_conv(&conv_input, &[num_tokens], &[0], Some(seq_slots))?;
+        }
         self.forward_from_embedding(xs, &emb, None, seq_slots)
     }
 }
@@ -1414,8 +1551,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dflash_ple_rollback_keeps_only_committed_history_per_slot() -> Result<()> {
+        let mut state = PleState {
+            verify: HashMap::new(),
+            graph_conv: None,
+            conv_state: Tensor::zeros((2, 3, 1), DType::F32, &Device::Cpu)?,
+            ctx: vec![vec![12, 13], vec![22, 23]],
+            ctx_valid: vec![true, true],
+            capacity: 2,
+        };
+        for (slot, start) in [(0, 10i64), (1, 20)] {
+            state.verify.insert(
+                slot,
+                PleVerifyHistory {
+                    tokens: (start - 2..start + 4).collect(),
+                    conv: Some(Tensor::from_vec(
+                        (start - 3..start + 4).map(|n| n as f32).collect(),
+                        (7, 1),
+                        &Device::Cpu,
+                    )?),
+                },
+            );
+        }
+        // The second request accepts two proposals. The first keeps only the anchor.
+        state.rollback_verify(1, 3)?;
+        state.rollback_verify(0, 1)?;
+        assert_eq!(state.ctx, [vec![9, 10], vec![21, 22]]);
+        assert_eq!(
+            state.conv_state.flatten_all()?.to_vec1::<f32>()?,
+            [8., 9., 10., 20., 21., 22.]
+        );
+        assert!(state.rollback_verify(1, 3).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn prefix_restores_token_and_convolution_history_after_slot_reuse() -> Result<()> {
         let mut state = PleState {
+            verify: HashMap::new(),
+            graph_conv: None,
             conv_state: Tensor::from_vec(vec![1f32, 2., 3., 4., 5., 6.], (3, 2, 1), &Device::Cpu)?,
             ctx: vec![vec![0, 0], vec![7, 8], vec![9, 10]],
             ctx_valid: vec![false, true, true],

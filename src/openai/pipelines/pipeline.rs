@@ -1,4 +1,4 @@
-use super::{get_token, TokenOrFinishReason};
+use super::{hub_api, TokenOrFinishReason};
 use crate::backend::gguf;
 #[cfg(all(feature = "cuda", feature = "graph"))]
 use crate::backend::graph::{CudaGraphFn, CudaGraphWrapper, GraphCapturer, ModelFn};
@@ -66,7 +66,7 @@ use candle_core::quantized::gguf_file;
 use candle_core::{DType, Device, Result, Tensor};
 use either::Either;
 use either::Either::{Left, Right};
-use hf_hub::{api::sync::ApiBuilder, Repo, RepoType};
+use hf_hub::{Repo, RepoType};
 use parking_lot::RwLock;
 use rayon::prelude::*;
 use regex::Regex;
@@ -121,6 +121,16 @@ pub enum LLMModel {
 
 fn tool_model_type_for(model: &LLMModel) -> ToolModelType {
     match model {
+        LLMModel::LlamaGGUF(model)
+            if model
+                .get_config()
+                .architectures
+                .as_ref()
+                .and_then(|a| a.first())
+                .is_some_and(|a| a == "mistral3") =>
+        {
+            ToolModelType::Mistral
+        }
         LLMModel::Llama(_) | LLMModel::LlamaGGUF(_) => ToolModelType::LLaMa,
         LLMModel::LLaMa4(_) => ToolModelType::LLaMa4,
         LLMModel::Qwen(_)
@@ -301,6 +311,12 @@ impl DefaultLoader {
         } else {
             Self::new(Some(draft_model.to_string()), None, None, None, None)
         };
+        if loader.model_id.is_some() {
+            return Ok((
+                loader.download_safetensors(None, hf_token, hf_token_path, true)?,
+                false,
+            ));
+        }
         loader.prepare_model_weights(hf_token, hf_token_path)
     }
 
@@ -525,7 +541,10 @@ impl DefaultLoader {
                 (Self::local_gguf_model(&main_file)?, true)
             }
             // --m <model_id> --f <remote_gguf_file>
-            (Some(_), None, Some(_)) => (self.download_gguf_model(None)?, true),
+            (Some(_), None, Some(_)) => (
+                self.download_gguf_with_token(None, hf_token, hf_token_path)?,
+                true,
+            ),
             // --m <model_id_or_path>
             (Some(model), None, None) => {
                 let model_path = Path::new(model);
@@ -554,8 +573,10 @@ impl DefaultLoader {
                     }
                 } else {
                     let loaded = self.download_model(None, hf_token.clone(), hf_token_path.clone());
-                    if loaded.is_ok() {
-                        (loaded.unwrap(), false)
+                    if loaded.is_ok()
+                        || std::env::var("HF_ENDPOINT").is_ok_and(|s| !s.trim().is_empty())
+                    {
+                        (loaded?, false)
                     } else {
                         info!("Try request model using cached huggingface token...");
                         if hf_token.is_none() && hf_token_path.is_none() {
@@ -606,41 +627,45 @@ impl DefaultLoader {
         hf_token: Option<String>,
         hf_token_path: Option<String>,
     ) -> Result<DefaultModelPaths> {
-        assert!(self.model_id.is_some(), "No model id provided!");
+        self.download_safetensors(revision, hf_token, hf_token_path, false)
+    }
 
-        let api = ApiBuilder::new()
-            .with_progress(true)
-            .with_token(Some(get_token(hf_token, hf_token_path)?))
-            .build()
-            .map_err(candle_core::Error::wrap)?;
+    fn download_safetensors(
+        &self,
+        revision: Option<String>,
+        hf_token: Option<String>,
+        hf_token_path: Option<String>,
+        draft: bool,
+    ) -> Result<DefaultModelPaths> {
+        let model = self
+            .model_id
+            .clone()
+            .ok_or_else(|| candle_core::Error::msg("No model id provided"))?;
+        let api = hub_api(true, hf_token, hf_token_path)?;
         let revision = revision.unwrap_or("main".to_string());
         let api = api.repo(Repo::with_revision(
-            self.model_id.clone().unwrap(),
+            model,
             RepoType::Model,
             revision.clone(),
         ));
 
-        let tokenizer_filename = api
-            .get("tokenizer.json")
-            .map_err(candle_core::Error::wrap)?;
-
         let config_filename = api.get("config.json").map_err(candle_core::Error::wrap)?;
-
-        let tokenizer_config_filename = match api.get("tokenizer_config.json") {
-            Ok(f) => f,
-            _ => "".into(),
+        // External drafts share the target tokenizer and often ship only config + weights.
+        let (tokenizer_filename, tokenizer_config_filename, generation_config_filename) = if draft {
+            Default::default()
+        } else {
+            let tokenizer = api
+                .get("tokenizer.json")
+                .map_err(candle_core::Error::wrap)?;
+            if api.get("chat_template.jinja").is_err() {
+                let _ = api.get("chat_template.json");
+            }
+            (
+                tokenizer,
+                api.get("tokenizer_config.json").unwrap_or_default(),
+                api.get("generation_config.json").unwrap_or_default(),
+            )
         };
-
-        let generation_config_filename = match api.get("generation_config.json") {
-            Ok(f) => f,
-            _ => "".into(),
-        };
-
-        // Cache optional chat template artifacts for fallback loading.
-        if api.get("chat_template.jinja").is_err() {
-            let _ = api.get("chat_template.json");
-        }
-
         let mut filenames = vec![];
         for rfilename in api
             .info()
@@ -693,6 +718,14 @@ impl DefaultLoader {
     }
 
     pub fn download_gguf_model(&self, revision: Option<String>) -> Result<DefaultModelPaths> {
+        self.download_gguf_with_token(revision, None, None)
+    }
+    fn download_gguf_with_token(
+        &self,
+        revision: Option<String>,
+        hf_token: Option<String>,
+        hf_token_path: Option<String>,
+    ) -> Result<DefaultModelPaths> {
         assert!(self.model_id.is_some(), "No model id provided!");
         let mut filename = self.weight_file.clone().unwrap();
         info!(
@@ -700,7 +733,7 @@ impl DefaultLoader {
             filename,
             self.model_id.as_ref().unwrap(),
         );
-        let api = hf_hub::api::sync::Api::new().unwrap();
+        let api = hub_api(true, hf_token, hf_token_path)?;
         let revision = revision.unwrap_or("main".to_string());
         let repo = api.repo(hf_hub::Repo::with_revision(
             self.model_id.clone().unwrap(),
@@ -803,11 +836,6 @@ impl DefaultLoader {
         #[cfg(feature = "nccl")] global_rank: Option<usize>, //must pass current global rank in multi-node mode
         #[cfg(feature = "nccl")] global_world_size: Option<usize>, //must pass total number of devices used in multi-node mode
     ) -> Result<(Vec<Box<DefaultPipeline>>, PipelineConfig)> {
-        if draft_paths.is_some() && gguf {
-            candle_core::bail!(
-                "DFlash2 requires a safetensors target model; GGUF targets are not supported"
-            );
-        }
         let draft_config = if let Some(draft_paths) = draft_paths.as_ref() {
             let config_data = std::fs::read(draft_paths.get_config_filename()).map_err(|e| {
                 candle_core::Error::msg(format!("Failed to read DFlash2 config: {e}"))
@@ -863,6 +891,7 @@ impl DefaultLoader {
                 if !matches!(
                     arch.as_str(),
                     "llama"
+                        | "mistral3"
                         | "llama3"
                         | "phi3"
                         | "qwen2"
@@ -929,7 +958,14 @@ impl DefaultLoader {
             let gguf_comm =
                 crate::openai::distributed::Rc::new(crate::openai::distributed::Comm::default());
 
-            let mtp_num_speculative = self.mtp_num_speculative.unwrap_or(0);
+            if draft_config.is_some() && arch != "qwen4exp" {
+                candle_core::bail!("DFlash2 supports Qwen4 GGUF targets, got {arch}");
+            }
+            let mtp_num_speculative = if draft_config.is_none() {
+                self.mtp_num_speculative.unwrap_or(0)
+            } else {
+                0
+            };
             let gguf_mtp_enabled = if mtp_num_speculative > 0 {
                 let is_mtp_model = matches!(arch.as_str(), "qwen35" | "qwen35moe");
                 if is_mtp_model {
@@ -953,7 +989,7 @@ impl DefaultLoader {
             };
 
             let (model, config, sep_style) = match arch.as_str() {
-                "llama" => {
+                "llama" | "mistral3" => {
                     let model = GGUFLLaMa::from_gguf(
                         &vb,
                         &device,
@@ -970,7 +1006,11 @@ impl DefaultLoader {
                     (
                         LLMModel::LlamaGGUF(Arc::new(model)),
                         cfg,
-                        SeparatorStyle::Llama,
+                        if arch == "mistral3" {
+                            SeparatorStyle::Mistral
+                        } else {
+                            SeparatorStyle::Llama
+                        },
                     )
                 }
                 "llama3" => {
@@ -1131,6 +1171,7 @@ impl DefaultLoader {
                         kv_cache_dtype,
                         gguf_comm.clone(),
                         decoder_nlayers,
+                        draft_config.as_ref().map(|draft| draft.block_size()),
                         Arc::clone(&reporter),
                     )?;
                     let cfg = model.get_config().clone();
@@ -1281,18 +1322,37 @@ impl DefaultLoader {
                 None
             };
             handle.join().unwrap();
+            let drafter = if let (Some(draft), Some(paths)) = (&draft_config, &draft_paths) {
+                let width = draft.validate_target(
+                    config.num_hidden_layers,
+                    config.hidden_size,
+                    Some(config.vocab_size),
+                    self.mtp_num_speculative,
+                )?;
+                Some(Arc::new(DFlashDrafter::new(
+                    draft,
+                    &paths.get_weight_filenames(),
+                    gguf_comm,
+                    dtype,
+                    &device,
+                    Some(width),
+                )?))
+            } else {
+                None
+            };
             (
                 vec![model],
                 vec![device],
                 config.to_owned(),
                 sep_style,
                 vec![mtp_head],
-                vec![None],
+                vec![drafter],
             )
         } else {
             let cfile = paths.get_config_filename();
             let arch = Config::get_model_arch(&cfile)?;
             if draft_config.is_some()
+                && !crate::openai::models::qwen4::is_qwen4_arch_name(&arch)
                 && !matches!(
                     arch.as_str(),
                     "Qwen3_5ForCausalLM"
@@ -1304,7 +1364,7 @@ impl DefaultLoader {
                 )
             {
                 candle_core::bail!(
-                    "DFlash2 currently supports only Qwen3.5-family target models, got {}",
+                    "DFlash2 supports Qwen4 and Qwen3.5-family target models, got {}",
                     arch
                 );
             }
@@ -1375,16 +1435,12 @@ impl DefaultLoader {
                 _ => panic!("Model not supported!"),
             };
             if let Some(draft_config) = draft_config.as_ref() {
-                if draft_config
-                    .target_layer_ids()
-                    .iter()
-                    .any(|&layer_id| layer_id >= config.num_hidden_layers)
-                {
-                    candle_core::bail!(
-                        "DFlash2 target_layer_ids exceed the target model's {} layers",
-                        config.num_hidden_layers
-                    );
-                }
+                draft_config.validate_target(
+                    config.num_hidden_layers,
+                    config.hidden_size,
+                    Some(config.vocab_size),
+                    self.mtp_num_speculative,
+                )?;
             }
             if !matches!(
                 arch.as_str(),
@@ -1618,7 +1674,18 @@ impl DefaultLoader {
                     // enable the per-layer speculative state buffers.
                     let speculative_mamba_enabled = mtp_head.is_some() || draft_config.is_some();
 
-                    let (model, sep) = match arch.as_str() {
+                    // Text-only exports can retain the multimodal architecture and
+                    // language_model prefix without shipping a vision tower.
+                    let has_vision = || {
+                        vb.contains_tensor("vision_tower.patch_embed.proj.weight")
+                            || vb.contains_tensor("model.visual.patch_embed.proj.weight")
+                    };
+                    let decoder_arch = match arch.as_str() {
+                        "Qwen3_5ForConditionalGeneration" if !has_vision() => "Qwen3_5ForCausalLM",
+                        "Qwen3_5MoeForConditionalGeneration" if !has_vision() => "Qwen3_5MoeForCausalLM",
+                        name => name,
+                    };
+                    let (model, sep) = match decoder_arch {
                         "LlamaForCausalLM" => (
                             LLMModel::Llama(Arc::new(
                                 Llama::load(
@@ -2386,10 +2453,7 @@ impl DefaultPipeline {
             DeepSeekGGUF,
         );
         #[cfg(all(feature = "cuda", feature = "graph", feature = "flashinfer"))]
-        let skip_flashinfer = config.needs_host_pages()
-            || config.kvcache_dtype.is_turboquant()
-            || (config.kvcache_dtype.is_fp8_keys() && !attention_rs::has_flashinfer_fp8_e4m3())
-            || config.gemma4_per_layer_cache_config().is_some();
+        let skip_flashinfer = !config.uses_flashinfer(_num_shards);
 
         #[cfg(all(feature = "cuda", feature = "graph", feature = "flashinfer"))]
         let flashinfer_kv_params = if skip_flashinfer {
@@ -2410,24 +2474,6 @@ impl DefaultPipeline {
                 head_dim: config.mla_kv_lora_rank(),
                 num_qo_heads: config.num_attention_heads,
             })
-        } else if let Some(per_layer_cfg) = config.gemma4_per_layer_cache_config() {
-            // For Gemma4 with heterogeneous head_dim, find the first layer with head_dim <= 256
-            // FlashInfer can be used for those layers, paged attention for others
-            let flash_compatible = per_layer_cfg.iter().find(|(_kv_heads, hd)| *hd <= 256);
-            if let Some(&(kv_heads, hd)) = flash_compatible {
-                Some(FlashInferKvParams {
-                    sliding_window: config.sliding_window,
-                    kv_dtype: _kv_cache_dtype,
-                    out_dtype: dtype,
-                    page_size: block_size,
-                    num_kv_heads: (kv_heads / _num_shards.max(1)).max(1),
-                    head_dim: hd,
-                    num_qo_heads: config.num_attention_heads / _num_shards,
-                })
-            } else {
-                // All layers have head_dim > 256, can't use FlashInfer
-                None
-            }
         } else {
             Some(FlashInferKvParams {
                 sliding_window: config.sliding_window,
@@ -2465,7 +2511,11 @@ impl DefaultPipeline {
             tool_config.start_token_str.as_str(),
             tool_config.end_token_str.as_str(),
         ];
-        let image_config = get_image_config(config)?;
+        let image_config = match &model {
+            // The text decoder can come from a conditional-generation export.
+            LLMModel::Qwen3_5(_) | LLMModel::Qwen3_5MoE(_) => None,
+            _ => get_image_config(config)?,
+        };
         let mut conversation = conversation;
         conversation.set_escape_tokens(DefaultConversation::collect_escape_tokens(
             &tokenizer,
@@ -2716,6 +2766,87 @@ impl DefaultPipeline {
         self.mtp_head.is_some() && self.mtp_num_speculative > 0
     }
 
+    pub(crate) fn uses_existing_anchor(&self) -> bool {
+        self.has_dflash() && (self.device.is_metal() || matches!(self.model, LLMModel::Qwen4(_)))
+    }
+
+    pub(crate) fn verify_existing_anchor(
+        &self,
+        seq_id: usize,
+        start: usize,
+        ids: &[u32],
+        positions: &Tensor,
+        metadata: &InputMetadata,
+        kv: Option<&Vec<(Tensor, Tensor)>>,
+    ) -> Result<(Tensor, Tensor)> {
+        let draft = self
+            .dflash_drafter
+            .as_ref()
+            .ok_or_else(|| candle_core::Error::msg("Missing DFlash2 drafter"))?;
+        #[cfg(all(feature = "cuda", feature = "graph"))]
+        if self.is_mtp_graph_captured(ids.len()) {
+            if let LLMModel::Qwen4(model) = &self.model {
+                model.prepare_verify_graph(seq_id, ids, start)?;
+            }
+        }
+        #[cfg(not(all(feature = "cuda", feature = "graph")))]
+        let _ = (seq_id, start);
+        let _mode = set_linear_is_prefill(true);
+        let (logits, taps) = self.forward_dflash_verify(
+            Tensor::new(ids, self.device())?,
+            positions,
+            kv,
+            metadata,
+            draft.target_layer_ids(),
+        )?;
+        Ok((logits, draft.project_layer_hiddens(&taps)?))
+    }
+
+    pub(crate) fn commit_dflash_block(
+        &self,
+        seq_id: usize,
+        projected: &Tensor,
+        accepted: usize,
+    ) -> Result<()> {
+        let keep = accepted + 1;
+        let width = projected.dim(0)?;
+        if keep < width {
+            if !self.mtp_rollback_mamba(seq_id, keep)? {
+                candle_core::bail!("Cannot roll back DFlash2 sequence {seq_id}");
+            }
+        } else if keep > width {
+            candle_core::bail!("DFlash2 acceptance exceeded verification width");
+        }
+        #[cfg(all(feature = "cuda", feature = "graph"))]
+        if keep == width && self.is_mtp_graph_captured(width) {
+            if let LLMModel::Qwen4(model) = &self.model {
+                model.commit_graph_ple(seq_id, keep)?;
+            }
+        }
+        self.dflash_drafter
+            .as_ref()
+            .ok_or_else(|| candle_core::Error::msg("Missing DFlash2 drafter"))?
+            .append_verified_context(seq_id, projected, accepted)
+    }
+
+    pub(crate) fn sample_verified_block(
+        &self,
+        logits: &Tensor,
+        group: &SequenceGroup,
+        draft: &[u32],
+    ) -> Result<crate::openai::models::qwen3_5_mtp::MtpVerifyResult> {
+        let p = &group.sampling_params;
+        let strategy = if p.temperature.is_some() {
+            LogitsProcessor::get_strategy(p.temperature, p.top_k, p.top_p, p.min_p)
+        } else {
+            self.logits_processor.sampling.clone()
+        };
+        let sampled = self
+            .logits_processor
+            .sample_batch(logits, &vec![strategy; logits.dim(0)?])?;
+        crate::openai::models::qwen3_5_mtp::verify_sampled_block(&sampled, draft)
+    }
+
     pub fn has_dflash(&self) -> bool {
         self.dflash_drafter.is_some()
     }
@@ -2731,6 +2862,14 @@ impl DefaultPipeline {
         max_verify_len: usize,
     ) -> Result<()> {
         match &self.model {
+            #[cfg(not(all(feature = "cuda", feature = "graph")))]
+            LLMModel::Qwen4(_) => Ok(()),
+            #[cfg(all(feature = "cuda", feature = "graph"))]
+            LLMModel::Qwen4(model) => {
+                model.allocate_verify_taps(target_layer_ids, max_verify_len)?;
+                Ok(())
+            }
+
             LLMModel::Qwen3_5(model) => {
                 model.preallocate_dflash_verify_buffers(target_layer_ids, max_verify_len)
             }
@@ -2740,12 +2879,15 @@ impl DefaultPipeline {
             LLMModel::Qwen3VL(model) => {
                 model.preallocate_dflash_verify_buffers(target_layer_ids, max_verify_len)
             }
-            _ => candle_core::bail!("DFlash2 requires a Qwen3.5-family target model"),
+            _ => candle_core::bail!("DFlash2 requires a Qwen4 or Qwen3.5-family target model"),
         }
     }
 
     pub fn take_dflash_verify_hiddens(&self, num_tokens: usize) -> Option<Vec<Tensor>> {
         match &self.model {
+            #[cfg(all(feature = "cuda", feature = "graph"))]
+            LLMModel::Qwen4(model) => model.verify_hiddens(num_tokens).ok(),
+
             LLMModel::Qwen3_5(model) => model.take_dflash_verify_hiddens(num_tokens),
             LLMModel::Qwen3_5MoE(model) => model.take_dflash_verify_hiddens(num_tokens),
             LLMModel::Qwen3VL(model) => model.take_dflash_verify_hiddens(num_tokens),
@@ -2765,6 +2907,15 @@ impl DefaultPipeline {
         // its GDN transition and CUDA-graph capture path.
         let _fp8_linear_prefill_guard = set_linear_is_prefill(input_metadata.is_prefill);
         match &self.model {
+            LLMModel::Qwen4(model) => model.forward_collecting_layers(
+                &input_tokens,
+                input_positions,
+                kv_cache,
+                input_metadata,
+                false,
+                target_layer_ids,
+            ),
+
             LLMModel::Qwen3_5(model) => model.forward_collecting_layers(
                 &input_tokens,
                 input_positions,
@@ -2786,7 +2937,7 @@ impl DefaultPipeline {
                 input_metadata,
                 target_layer_ids,
             ),
-            _ => candle_core::bail!("DFlash2 requires a Qwen3.5-family target model"),
+            _ => candle_core::bail!("DFlash2 requires a Qwen4 or Qwen3.5-family target model"),
         }
     }
 
@@ -2803,6 +2954,12 @@ impl DefaultPipeline {
         // rule as ordinary decode graph replay in `forward`.
         let _prefill_guard = set_linear_is_prefill(true);
         match &self.model {
+            LLMModel::Qwen4(model) => {
+                let _guard = model.lock_mamba_cache_for_graph();
+                self.capturer
+                    .replay_mtp(input_tokens, input_positions, input_metadata)
+            }
+
             LLMModel::Qwen3_5(model) => {
                 let _mamba_guard = model.lock_mamba_cache_for_graph();
                 self.capturer
@@ -2868,6 +3025,7 @@ impl DefaultPipeline {
 
     pub fn dflash_draft_tokens(
         &self,
+        seq_id: usize,
         target_hidden: &Tensor,
         anchor_token: u32,
     ) -> Result<Vec<u32>> {
@@ -2880,19 +3038,27 @@ impl DefaultPipeline {
             match &self.model {
                 LLMModel::Qwen3_5(model) => model.embed_forward(draft_tokens),
                 LLMModel::Qwen3_5MoE(model) => model.embed_forward(draft_tokens),
+                LLMModel::Qwen4(model) => model.embed_forward(draft_tokens),
                 LLMModel::Qwen3VL(model) => model.embed_forward(draft_tokens),
-                _ => candle_core::bail!("DFlash2 supports Qwen3.5-family target models"),
+                _ => candle_core::bail!("DFlash2 supports Qwen4 and Qwen3.5-family target models"),
             }
         };
         let lm_head_fn = |hidden: &Tensor| -> Result<Tensor> {
             match &self.model {
                 LLMModel::Qwen3_5(model) => model.forward_lm_head(hidden),
                 LLMModel::Qwen3_5MoE(model) => model.forward_lm_head(hidden),
+                LLMModel::Qwen4(model) => model.forward_lm_head(hidden),
                 LLMModel::Qwen3VL(model) => model.forward_lm_head(hidden),
-                _ => candle_core::bail!("DFlash2 supports Qwen3.5-family target models"),
+                _ => candle_core::bail!("DFlash2 supports Qwen4 and Qwen3.5-family target models"),
             }
         };
-        drafter.draft_tokens(target_hidden, &embed_fn, &lm_head_fn, anchor_token)
+        drafter.draft_tokens_for_seq(
+            Some(seq_id),
+            target_hidden,
+            &embed_fn,
+            &lm_head_fn,
+            anchor_token,
+        )
     }
 
     pub fn preallocate_mtp_hidden_buffer(&self, max_batch_size: usize) -> Result<()> {
@@ -2963,6 +3129,8 @@ impl DefaultPipeline {
 
     pub fn mtp_rollback_mamba(&self, seq_id: usize, keep_tokens: usize) -> Result<bool> {
         match &self.model {
+            LLMModel::Qwen4(model) => model.mtp_rollback_mamba(seq_id, keep_tokens),
+
             LLMModel::Qwen3_5(model) => model.mtp_rollback_mamba(seq_id, keep_tokens),
             LLMModel::Qwen3_5MoE(model) => model.mtp_rollback_mamba(seq_id, keep_tokens),
             LLMModel::QWen3_5GGUF(model) => model.mtp_rollback_mamba(seq_id, keep_tokens),
@@ -3252,7 +3420,7 @@ impl DefaultPipeline {
     }
 
     pub fn tokens_to_results(
-        &mut self,
+        &self,
         tokens: &[u32],
         groups: &VecDeque<Arc<SequenceGroup>>,
     ) -> Result<Vec<TokenOrFinishReason>> {
@@ -3341,6 +3509,9 @@ impl DefaultPipeline {
     }
 
     pub fn release_sequence_state(&self, sequence_id: usize) {
+        if let Some(drafter) = &self.dflash_drafter {
+            drafter.clear_seq_hidden(sequence_id);
+        }
         match &self.model {
             LLMModel::Qwen3_5(model) => model.release_sequence_state(sequence_id),
             LLMModel::DeepSeekV4(model) => model.clear_seq_state(sequence_id),
@@ -3483,7 +3654,11 @@ impl DefaultPipeline {
             #[cfg(not(feature = "flashinfer"))]
             LLMModel::GLM5(_) => Ok(()),
             _ => {
-                self.capturer.capture(&self.device, kv_caches)?;
+                if let (LLMModel::Qwen4(model), Some(draft)) = (&self.model, &self.dflash_drafter) {
+                    draft.capture_qwen4(model)?;
+                } else {
+                    self.capturer.capture(&self.device, kv_caches)?;
+                }
                 if self.has_mtp() || self.has_dflash() {
                     let speculative_tokens = if self.has_dflash() {
                         self.dflash_drafter
@@ -3495,6 +3670,13 @@ impl DefaultPipeline {
                     };
                     self.capturer
                         .capture_mtp(&self.device, kv_caches, speculative_tokens)?;
+                    if matches!(self.model, LLMModel::Qwen4(_)) && self.has_dflash() {
+                        for width in crate::openai::models::dflash::SHORT_WINDOWS {
+                            if width < speculative_tokens {
+                                self.capturer.capture_mtp(&self.device, kv_caches, width)?;
+                            }
+                        }
+                    }
                 }
                 match &self.model {
                     LLMModel::Qwen3_5(model) => model.reset_mamba_cache()?,

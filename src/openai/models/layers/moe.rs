@@ -2333,6 +2333,8 @@ fn maybe_swizzle_nvfp4_scales(scales: &Tensor) -> Result<Option<Tensor>> {
             ));
         }
     }
+    #[cfg(not(feature = "cuda"))]
+    let _ = scales;
     Ok(None)
 }
 

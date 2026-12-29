@@ -896,31 +896,17 @@ impl Qwen3_5MoE {
             }
         }
 
-        if collect_layer_ids.is_some() {
-            let logits_xs = if !seqlens.is_empty() {
-                let indices: Vec<_> = seqlens.iter().map(|x| x - 1).collect();
-                xs.index_select(
-                    &Tensor::from_vec(indices, (seqlens.len(),), xs.device())?,
-                    0,
-                )?
-            } else {
-                xs
-            };
-            let logits_xs = self.norm.forward(&logits_xs)?;
-            let logits = self.lm_head.forward(&logits_xs.to_dtype(self.dtype)?)?;
-            return logits.to_dtype(DType::F32);
-        }
-
-        if !seqlens.is_empty() && !return_hidden {
-            let indices: Vec<_> = seqlens.iter().map(|x| x - 1 as u32).collect();
-            let batch = indices.len();
-            xs = xs.index_select(&Tensor::from_vec(indices, (batch,), xs.device())?, 0)?;
+        if !return_hidden {
+            xs = super::layers::logit_rows(&xs, &seqlens, input_metadata.is_mtp_verify)?;
         }
 
         let xs = self.norm.forward(&xs)?;
 
         if return_hidden {
             return xs.to_dtype(DType::F32);
+        }
+        if collect_layer_ids.is_some() {
+            return self.forward_lm_head(&xs);
         }
         if let Ok(guard) = self.mtp_hidden_buffer.lock() {
             if let Some(buf) = guard.as_ref() {

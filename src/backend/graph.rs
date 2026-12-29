@@ -365,7 +365,7 @@ pub struct MtpGraphCaptureVars {
     pub flashinfer_batch_indices: Tensor,
     #[cfg(feature = "flashinfer")]
     pub flashinfer_positions: Tensor,
-    pub outputs: BTreeMap<usize, Tensor>,
+    pub output: Tensor,
 }
 
 pub struct GraphCapturer<M: CudaGraphModule> {
@@ -380,7 +380,7 @@ pub struct GraphCapturer<M: CudaGraphModule> {
     pub is_mla: bool,
     #[cfg(feature = "flashinfer")]
     pub flashinfer_kv_params: Option<FlashInferKvParams>,
-    pub mtp_graph_vars: Option<MtpGraphCaptureVars>,
+    pub mtp_graph_vars: BTreeMap<usize, MtpGraphCaptureVars>,
 }
 
 #[derive(Clone, Copy)]
@@ -474,7 +474,7 @@ impl<M: CudaGraphModule> GraphCapturer<M> {
             is_mla,
             #[cfg(feature = "flashinfer")]
             flashinfer_kv_params: *flashinfer_kv_params,
-            mtp_graph_vars: None,
+            mtp_graph_vars: BTreeMap::new(),
         }
     }
 
@@ -804,13 +804,14 @@ impl<M: CudaGraphModule> GraphCapturer<M> {
             is_mtp_verify: true,
         };
 
-        let mut outputs = BTreeMap::<usize, Tensor>::new();
+        let mut output = None;
         let _guard = candle_core::cuda_backend::cuda_param_cache_scope(true);
         for phase in CapturePhase::ALL {
             let should_capture =
                 !phase.is_cache_prewarm() && (!phase.is_warmup() || capture_in_warmup);
             if should_capture {
-                self.model.start_capture(verify_len)?;
+                // Keep verification separate from ordinary decode batches of the same size.
+                self.model.start_capture(usize::MAX - verify_len)?;
             }
             if phase.is_warmup() {
                 let _ = self
@@ -824,7 +825,7 @@ impl<M: CudaGraphModule> GraphCapturer<M> {
                 let out = self
                     .model
                     .forward(&input_ids, &positions, kv_caches, &input_metadata)?;
-                outputs.insert(verify_len, out);
+                output = Some(out);
             }
             if should_capture {
                 self.model.end_capture(!phase.is_warmup())?;
@@ -838,27 +839,31 @@ impl<M: CudaGraphModule> GraphCapturer<M> {
             verify_len,
             use_flashinfer
         );
-        self.mtp_graph_vars = Some(MtpGraphCaptureVars {
-            input_ids,
-            positions,
-            mamba_slot_mapping,
-            slot_mapping,
-            context_lens,
-            block_tables,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            #[cfg(feature = "flashinfer")]
-            flashinfer_indptr,
-            #[cfg(feature = "flashinfer")]
-            flashinfer_indices,
-            #[cfg(feature = "flashinfer")]
-            flashinfer_last_len,
-            #[cfg(feature = "flashinfer")]
-            flashinfer_batch_indices,
-            #[cfg(feature = "flashinfer")]
-            flashinfer_positions,
-            outputs,
-        });
+        self.mtp_graph_vars.insert(
+            verify_len,
+            MtpGraphCaptureVars {
+                input_ids,
+                positions,
+                mamba_slot_mapping,
+                slot_mapping,
+                context_lens,
+                block_tables,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                #[cfg(feature = "flashinfer")]
+                flashinfer_indptr,
+                #[cfg(feature = "flashinfer")]
+                flashinfer_indices,
+                #[cfg(feature = "flashinfer")]
+                flashinfer_last_len,
+                #[cfg(feature = "flashinfer")]
+                flashinfer_batch_indices,
+                #[cfg(feature = "flashinfer")]
+                flashinfer_positions,
+                output: output
+                    .ok_or_else(|| candle_core::Error::msg("Missing verification graph output"))?,
+            },
+        );
         Ok(())
     }
 
@@ -885,9 +890,7 @@ impl<M: CudaGraphModule> GraphCapturer<M> {
     }
 
     pub fn is_mtp_captured(&self, verify_len: usize) -> bool {
-        self.mtp_graph_vars
-            .as_ref()
-            .map_or(false, |v| v.outputs.contains_key(&verify_len))
+        self.mtp_graph_vars.contains_key(&verify_len)
     }
 
     pub fn replay_mtp(
@@ -906,15 +909,11 @@ impl<M: CudaGraphModule> GraphCapturer<M> {
         let verify_len = input_ids.dim(0)?;
         let max_num_blocks = (self.max_model_len + self.block_size - 1) / self.block_size;
 
-        let mtp_vars = self
-            .mtp_graph_vars
-            .as_ref()
-            .ok_or_else(|| candle_core::Error::msg("MTP graphs not captured"))?;
-
-        if !mtp_vars.outputs.contains_key(&verify_len) {
-            candle_core::bail!("MTP verify graph for len {} is not captured!", verify_len);
-        }
-
+        let mtp_vars = self.mtp_graph_vars.get(&verify_len).ok_or_else(|| {
+            candle_core::Error::msg(format!(
+                "MTP verify graph for len {verify_len} is not captured"
+            ))
+        })?;
         mtp_vars.input_ids.zero_()?;
         mtp_vars.input_ids.copy_(input_ids, 0)?;
         mtp_vars.positions.zero_()?;
@@ -997,8 +996,8 @@ impl<M: CudaGraphModule> GraphCapturer<M> {
             }
         }
 
-        self.model.replay(verify_len)?;
-        mtp_vars.outputs[&verify_len].contiguous()
+        self.model.replay(usize::MAX - verify_len)?;
+        mtp_vars.output.contiguous()
     }
 
     pub fn replay(

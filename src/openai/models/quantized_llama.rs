@@ -9,11 +9,12 @@ use crate::openai::distributed::{Comm, Rc, VocabParallelLinear};
 use crate::openai::models::layers::qrmsnorm::QRmsNorm;
 use crate::openai::models::mask::get_attention_causal_mask;
 use crate::InputMetadata;
-use candle_core::quantized::QMatMul;
+use candle_core::quantized::{gguf_file::Value, QMatMul};
 use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::{Embedding, Module};
 use either::Either;
 use parking_lot::RwLock;
+use std::collections::HashMap;
 use std::iter::zip;
 use std::sync::Arc;
 
@@ -151,6 +152,57 @@ pub struct GGUFLLaMa {
     cfg: Config,
     dtype: DType,
     device: Device,
+}
+
+fn apply_mistral3_metadata(
+    cfg: &mut Config,
+    metadata: &HashMap<String, Value>,
+    vocab_size: usize,
+) -> Result<()> {
+    use super::{ScalingValue, TokenID};
+    let token = |name: &str| {
+        metadata
+            .get(name)
+            .map(|v| v.to_u32().map(|id| TokenID(Either::Left(Some(id)))))
+            .transpose()
+    };
+    cfg.architectures = Some(vec!["mistral3".into()]);
+    cfg.vocab_size = vocab_size;
+    cfg.bos_token_id = token("tokenizer.ggml.bos_token_id")?;
+    cfg.eos_token_id = token("tokenizer.ggml.eos_token_id")?;
+    cfg.custom_stop_tokens = None;
+
+    let scaling_type = metadata
+        .get("mistral3.rope.scaling.type")
+        .map(Value::to_string)
+        .transpose()?;
+    if scaling_type.map(String::as_str) != Some("yarn") {
+        return Ok(());
+    }
+    let factor = metadata
+        .get("mistral3.rope.scaling.factor")
+        .ok_or_else(|| candle_core::Error::msg("Missing Mistral3 YaRN scaling factor"))?
+        .to_f32()? as f64;
+    let original = cfg
+        .original_max_position_embeddings
+        .ok_or_else(|| candle_core::Error::msg("Missing Mistral3 YaRN original context length"))?;
+    // GGUF context_length already includes the scaling factor.
+    cfg.max_position_embeddings = Some(original);
+    let mut scaling = HashMap::from([
+        ("rope_type".into(), ScalingValue::String("yarn".into())),
+        ("factor".into(), ScalingValue::Single(factor)),
+        (
+            "original_max_position_embeddings".into(),
+            ScalingValue::Single(original as f64),
+        ),
+    ]);
+    for name in ["beta_fast", "beta_slow"] {
+        if let Some(value) = metadata.get(&format!("mistral3.rope.scaling.yarn_{name}")) {
+            scaling.insert(name.into(), ScalingValue::Single(value.to_f32()? as f64));
+        }
+    }
+    cfg.rope_scaling = Some(scaling);
+    Ok(())
 }
 
 impl GGUFLLaMa {
@@ -311,6 +363,9 @@ impl GGUFLLaMa {
             partial_rotary_factor,
             kv_cache_dtype,
         );
+        if arch == "mistral3" {
+            apply_mistral3_metadata(&mut cfg, &metadata, vocab_size)?;
+        }
         cfg.apply_runtime_rope_overrides(yarn_scaling_factor);
         let rotary_emb = Arc::new(ScalingRotaryEmbedding::new(
             DType::F32,
@@ -509,5 +564,51 @@ impl GGUFLLaMa {
 
     pub fn get_config(&self) -> &Config {
         &self.cfg
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mistral3_uses_gguf_tokens_and_scales_context_once() -> Result<()> {
+        let mut cfg = GGUFLLaMa::into_config(
+            128,
+            64,
+            256,
+            1,
+            2,
+            1,
+            1e-5,
+            10000.,
+            32768,
+            Some(8192),
+            None,
+            DType::BF16,
+        );
+        let metadata = HashMap::from([
+            ("tokenizer.ggml.eos_token_id".into(), Value::U32(2)),
+            (
+                "mistral3.rope.scaling.type".into(),
+                Value::String("yarn".into()),
+            ),
+            ("mistral3.rope.scaling.factor".into(), Value::F32(4.)),
+            (
+                "mistral3.rope.scaling.yarn_beta_fast".into(),
+                Value::F32(32.),
+            ),
+        ]);
+        apply_mistral3_metadata(&mut cfg, &metadata, 131072)?;
+        assert!(cfg.bos_token_id.is_none());
+        assert!(matches!(
+            cfg.eos_token_id,
+            Some(super::super::TokenID(Either::Left(Some(2))))
+        ));
+        assert!(cfg.custom_stop_tokens.is_none());
+        assert_eq!(cfg.vocab_size, 131072);
+        assert_eq!(cfg.max_position_embeddings, Some(8192));
+        assert_eq!(cfg.effective_max_seq_len(), 32768);
+        Ok(())
     }
 }

@@ -24,6 +24,7 @@ pub static MTP_TOTAL_ACCEPTED: AtomicUsize = AtomicUsize::new(0);
 pub static MTP_TOTAL_STEPS: AtomicUsize = AtomicUsize::new(0);
 pub static DFLASH_TOTAL_PROPOSED: AtomicUsize = AtomicUsize::new(0);
 pub static DFLASH_TOTAL_ACCEPTED: AtomicUsize = AtomicUsize::new(0);
+pub static DFLASH_TOTAL_EMITTED: AtomicUsize = AtomicUsize::new(0);
 pub static DFLASH_TOTAL_STEPS: AtomicUsize = AtomicUsize::new(0);
 pub const MTP_STATS_LOG_INTERVAL_STEPS: usize = 256;
 
@@ -100,6 +101,10 @@ pub fn mtp_stats_summary() -> String {
 }
 
 pub fn dflash_stats_update(proposed: usize, accepted: usize) {
+    record_dflash_step(proposed, accepted, accepted + 2)
+}
+pub(crate) fn record_dflash_step(proposed: usize, accepted: usize, emitted: usize) {
+    DFLASH_TOTAL_EMITTED.fetch_add(emitted, Ordering::Relaxed);
     DFLASH_TOTAL_PROPOSED.fetch_add(proposed, Ordering::Relaxed);
     DFLASH_TOTAL_ACCEPTED.fetch_add(accepted, Ordering::Relaxed);
     DFLASH_TOTAL_STEPS.fetch_add(1, Ordering::Relaxed);
@@ -119,7 +124,7 @@ pub fn dflash_stats_summary() -> String {
             0.0
         },
         if steps > 0 {
-            (accepted + 2 * steps) as f64 / steps as f64
+            DFLASH_TOTAL_EMITTED.load(Ordering::Relaxed) as f64 / steps as f64
         } else {
             1.0
         }
@@ -595,6 +600,7 @@ impl GgufDenseMlp {
         } else {
             up
         };
+        #[cfg_attr(not(feature = "nccl"), allow(unused_mut))]
         let mut y = qmatmul_forward(&self.down, &(candle_nn::ops::silu(&gate)? * up)?)?;
         #[cfg(feature = "nccl")]
         if let Some(all_reduce) = &self.all_reduce {
@@ -1036,4 +1042,33 @@ impl Qwen3_5MtpHead {
             ),
         }
     }
+}
+
+pub(crate) fn verify_sampled_block(target: &[u32], draft: &[u32]) -> Result<MtpVerifyResult> {
+    if target.len() != draft.len() + 1 {
+        candle_core::bail!("DFlash2 needs one target row per proposal plus a continuation");
+    }
+    let accepted = target.iter().zip(draft).take_while(|(a, b)| a == b).count();
+    Ok(MtpVerifyResult {
+        accepted_tokens: draft[..accepted].to_vec(),
+        continuation_token: target[accepted],
+        num_accepted: accepted,
+        num_proposed: draft.len(),
+    })
+}
+
+#[test]
+fn sampled_block_commits_only_the_matching_prefix_and_one_target_token() -> Result<()> {
+    let proposals = [7, 8, 9];
+    for accepted in 0..=proposals.len() {
+        let mut target = [7, 8, 9, 10];
+        target[accepted] = 42;
+        let result = verify_sampled_block(&target, &proposals)?;
+        assert_eq!(result.accepted_tokens, proposals[..accepted]);
+        assert_eq!(result.num_accepted, accepted);
+        assert_eq!(result.num_proposed, proposals.len());
+        assert_eq!(result.continuation_token, 42);
+    }
+    assert!(verify_sampled_block(&proposals, &proposals).is_err());
+    Ok(())
 }

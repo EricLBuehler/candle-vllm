@@ -29,6 +29,7 @@ impl LLMEngine {
         Ok(())
     }
 
+    #[cfg_attr(not(any(feature = "flashinfer", feature = "nccl")), allow(dead_code))]
     pub(crate) fn used_blocks_for_len(
         seq_len: usize,
         block_size: usize,

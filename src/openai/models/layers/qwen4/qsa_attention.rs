@@ -9,6 +9,36 @@ use candle_core::{DType, Result, Tensor};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+// Completed groups live in position-addressed pages. Only the running sum
+// for the incomplete group must be rewound when verification rejects a suffix.
+#[derive(Clone)]
+struct QsaVerifyHistory {
+    offset: usize,
+    start_pos: usize,
+    before: Tensor,
+    keys: Tensor,
+}
+
+impl QsaVerifyHistory {
+    fn retained_sum(&self, keep: usize, ratio: usize) -> Result<Tensor> {
+        if keep > self.keys.dim(0)? {
+            candle_core::bail!("Qwen4 QSA verify prefix out of bounds");
+        }
+        let remainder = (self.start_pos + keep) % ratio;
+        let mut sum = if remainder > keep {
+            self.before.clone()
+        } else {
+            self.before.zeros_like()?
+        };
+        // Match the indexer's FP32 accumulation order, including a partial
+        // group carried across the boundary from the previous decode step.
+        for row in keep.saturating_sub(remainder)..keep {
+            sum = (sum + self.keys.narrow(0, row, 1)?)?;
+        }
+        Ok(sum)
+    }
+}
+
 /// Qwen4 QSA indexer plus exact selected-token attention on the shared paged
 /// K/V cache. Compressed index keys use the same page IDs as K/V, so complete
 /// prefix pages remain reusable across requests.
@@ -25,6 +55,8 @@ pub struct Qwen4QSAAttention {
     indexer_eps: f32,
     compressed_cache: Mutex<Option<Tensor>>,
     pending_accum: Mutex<Option<Tensor>>,
+    verify: Mutex<Vec<QsaVerifyHistory>>,
+    graph_verify: Mutex<Option<QsaVerifyHistory>>,
 }
 
 impl Qwen4QSAAttention {
@@ -103,6 +135,8 @@ impl Qwen4QSAAttention {
             indexer_eps,
             compressed_cache: Mutex::new(None),
             pending_accum: Mutex::new(None),
+            verify: Mutex::new(Vec::new()),
+            graph_verify: Mutex::new(None),
         }
     }
 
@@ -165,6 +199,44 @@ impl Qwen4QSAAttention {
         Ok(accum.clone())
     }
 
+    #[cfg(all(feature = "cuda", feature = "graph"))]
+    pub(crate) fn prepare_verify_graph(&self, start_pos: usize) -> Result<()> {
+        let mut snapshot = self
+            .graph_verify
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| candle_core::Error::Msg("Missing QSA graph history".into()))?;
+        snapshot.start_pos = start_pos;
+        let mut verify = self.verify.lock().unwrap();
+        verify.clear();
+        verify.push(snapshot);
+        Ok(())
+    }
+
+    pub(crate) fn rollback_verify(&self, slot: usize, keep: usize, offset: usize) -> Result<()> {
+        let verify = self
+            .verify
+            .lock()
+            .map_err(|_| candle_core::Error::Msg("QSA verify lock poisoned".into()))?;
+        let history = verify
+            .iter()
+            .find(|h| h.offset == offset)
+            .ok_or_else(|| candle_core::Error::Msg("Missing Qwen4 QSA verify history".into()))?;
+        let sum = history.retained_sum(keep, self.compress_ratio)?;
+        let pending = self
+            .pending_accum
+            .lock()
+            .map_err(|_| candle_core::Error::Msg("QSA accumulator lock poisoned".into()))?;
+        let pending = pending
+            .as_ref()
+            .ok_or_else(|| candle_core::Error::Msg("Missing QSA accumulator".into()))?;
+        pending
+            .narrow(0, 0, 1)?
+            .copy_(&sum, slot * self.indexer_head_dim)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn prepare_index_qk(
         &self,
         xs: &Tensor,
@@ -173,10 +245,66 @@ impl Qwen4QSAAttention {
         seq_slots: &Tensor,
         rotary_emb: &ScalingRotaryEmbedding,
         key_cache: &Tensor,
+        verify: Option<&InputMetadata>,
     ) -> Result<(Tensor, Tensor)> {
         let rope = &rotary_emb.0;
+        let packed = self.index_qk_proj.forward(xs)?;
+        let pending = self.pending_accumulator(key_cache)?;
+        if let Some(meta) = verify {
+            let before = pending.index_select(seq_slots, 0)?;
+            let dim = self.indexer_head_dim;
+            let keys = packed
+                .narrow(1, self.indexer_heads * dim, self.indexer_kv_heads * dim)?
+                .contiguous()?
+                .to_dtype(DType::F32)?;
+            let keys = if self.indexer_kv_heads == 1 {
+                keys
+            } else {
+                keys.reshape((xs.dim(0)?, self.indexer_kv_heads, dim))?
+                    .mean(1)?
+            };
+            if meta.block_tables_host.is_none() {
+                // Retain the device snapshots across CUDA graph launches.
+                let mut graph = self.graph_verify.lock().unwrap();
+                if graph.is_none() {
+                    *graph = Some(QsaVerifyHistory {
+                        offset: 0,
+                        start_pos: 0,
+                        before: before.zeros_like()?,
+                        keys: keys.zeros_like()?,
+                    });
+                }
+                let snapshot = graph.as_ref().unwrap();
+                snapshot.before.copy_(&before, 0)?;
+                snapshot.keys.narrow(0, 0, keys.dim(0)?)?.copy_(&keys, 0)?;
+            } else {
+                let lengths = meta.seqlens.as_deref().unwrap_or_default();
+                let ends = meta.context_lens_host.as_deref().unwrap_or_default();
+                if lengths.len() != seq_slots.dim(0)? || ends.len() != lengths.len() {
+                    candle_core::bail!("Missing QSA verification lengths");
+                }
+                let mut history = self
+                    .verify
+                    .lock()
+                    .map_err(|_| candle_core::Error::Msg("QSA verify lock poisoned".into()))?;
+                history.clear();
+                let mut offset = 0;
+                for (i, (&len, &end)) in lengths.iter().zip(ends).enumerate() {
+                    let start_pos = end.checked_sub(len).ok_or_else(|| {
+                        candle_core::Error::Msg("Invalid QSA verify length".into())
+                    })?;
+                    history.push(QsaVerifyHistory {
+                        offset,
+                        start_pos: start_pos as usize,
+                        before: before.narrow(0, i, 1)?,
+                        keys: keys.narrow(0, offset, len as usize)?,
+                    });
+                    offset += len as usize;
+                }
+            }
+        }
         attention_rs::qwen4::qsa_prepare_packed(
-            &self.index_qk_proj.forward(xs)?,
+            &packed,
             &self.q_norm,
             &self.k_norm,
             &rope.cos,
@@ -184,7 +312,7 @@ impl Qwen4QSAAttention {
             positions,
             cu_seqlens_q,
             seq_slots,
-            &self.pending_accumulator(key_cache)?,
+            &pending,
             self.indexer_heads,
             self.indexer_kv_heads,
             self.compress_ratio,
@@ -210,7 +338,7 @@ impl Qwen4QSAAttention {
             candle_core::Error::Msg("Qwen4 QSA decode requires device page tables".into())
         })?;
         let (q_normed, compressed) =
-            self.prepare_index_qk(xs, positions, None, seq_slots, rotary_emb, key_cache)?;
+            self.prepare_index_qk(xs, positions, None, seq_slots, rotary_emb, key_cache, None)?;
         let side_cache = self.side_cache(key_cache, compressed.dtype())?;
         attention_rs::qwen4::qsa_store_groups_paged(
             &compressed,
@@ -328,8 +456,15 @@ impl Qwen4QSAAttention {
                 .as_ref()
                 .ok_or_else(|| candle_core::Error::Msg("QSA missing page table".into()))?;
             let max_context = input_metadata.max_context_len;
-            let (q, groups) =
-                self.prepare_index_qk(xs, positions, cu, seq_slots, rotary_emb, key_cache)?;
+            let (q, groups) = self.prepare_index_qk(
+                xs,
+                positions,
+                cu,
+                seq_slots,
+                rotary_emb,
+                key_cache,
+                input_metadata.is_mtp_verify.then_some(input_metadata),
+            )?;
             let side = self.side_cache(key_cache, groups.dtype())?;
             return attention_rs::qwen4::qsa_paged_groups_metal(
                 &q,
@@ -414,6 +549,7 @@ impl Qwen4QSAAttention {
             seq_slots,
             rotary_emb,
             key_cache,
+            input_metadata.is_mtp_verify.then_some(input_metadata),
         )?;
         let side_cache = self.side_cache(key_cache, compressed.dtype())?;
         let block_size = key_cache.dim(1)?;
@@ -511,6 +647,80 @@ impl Qwen4QSAAttention {
         let (key_cache, _) = cache.ok_or_else(|| {
             candle_core::Error::Msg("Qwen4 QSA requires paged K/V cache tensors".into())
         })?;
+        if input_metadata.is_mtp_verify && seq_slots.dim(0)? == 1 && xs.device().is_cuda() {
+            let token_count = xs.dim(0)?;
+            // A captured block has one sequence and a dynamic device start position.
+            // Reuse the paged selector with the same page table for each query row.
+            let offsets = input_metadata
+                .cu_seqlens_q
+                .as_ref()
+                .ok_or_else(|| candle_core::Error::Msg("Missing verify offsets".into()))?;
+            let tables = input_metadata
+                .block_tables
+                .as_ref()
+                .ok_or_else(|| candle_core::Error::Msg("Missing verify pages".into()))?;
+            let (q, groups) = self.prepare_index_qk(
+                xs,
+                positions,
+                Some(offsets),
+                seq_slots,
+                rotary_emb,
+                key_cache,
+                Some(input_metadata),
+            )?;
+            let side = self.side_cache(key_cache, groups.dtype())?;
+            attention_rs::qwen4::qsa_store_groups_prefill_paged(
+                &groups,
+                &side,
+                positions,
+                offsets,
+                tables,
+                self.compress_ratio,
+            )?;
+            let tables = tables
+                .broadcast_as((token_count, tables.dim(1)?))?
+                .contiguous()?;
+            let selected = attention_rs::qwen4::qsa_select_decode_paged(
+                &q,
+                &side,
+                &tables,
+                positions,
+                0,
+                self.compress_ratio,
+                self.indexer_budget / self.compress_ratio,
+            )?;
+            // The sparse prefill kernel serializes up to 2048 KV reads per
+            // query. Use split-KV decode for the small verify batch. Physical
+            // writes still use the packed slots, and every query has its own
+            // causal end and independently selected groups.
+            let decode = InputMetadata {
+                is_prefill: false,
+                is_mla: false,
+                sequence_ids: None,
+                mamba_slot_mapping: None,
+                slot_mapping: input_metadata.slot_mapping.clone(),
+                block_tables: Some(tables),
+                block_tables_host: None,
+                context_lens_host: None,
+                context_lens: Some((positions.to_dtype(DType::F32)? + 1.)?.to_dtype(DType::U32)?),
+                cu_seqlens_q: None,
+                cu_seqlens_k: None,
+                max_seqlen_q: 1,
+                max_seqlen_k: input_metadata.max_seqlen_k,
+                max_context_len: input_metadata.max_context_len,
+                seqlens: None,
+                flashinfer_metadata: None,
+                is_mtp_verify: true,
+            };
+            return self.attention.forward_qsa_sparse(
+                xs,
+                positions,
+                cache,
+                &decode,
+                &selected,
+                self.compress_ratio,
+            );
+        }
         let selected = self.prepare_selected_groups(
             xs,
             positions,
@@ -550,4 +760,32 @@ fn fits_qsa_budget(context_lens: &[u32], ratio: usize, budget: usize) -> bool {
 fn qsa_dense_prefill_requires_every_completed_group_to_fit() {
     assert!(fits_qsa_budget(&[1, 2048, 2051], 4, 2048));
     assert!(!fits_qsa_budget(&[2048, 2052], 4, 2048));
+}
+
+#[test]
+fn dflash_qsa_rollback_matches_incremental_group_sums() -> Result<()> {
+    let device = &candle_core::Device::Cpu;
+    let keys = Tensor::from_vec((1..=8).map(|n| n as f32).collect(), (8, 1), device)?;
+    for start_pos in 8..12 {
+        let history = QsaVerifyHistory {
+            offset: 8,
+            start_pos,
+            before: Tensor::new(&[[30f32]], device)?,
+            keys: keys.clone(),
+        };
+        let mut expected = if start_pos % 4 == 0 { 0. } else { 30. };
+        for keep in 1..=8 {
+            expected += keep as f32;
+            if (start_pos + keep) % 4 == 0 {
+                expected = 0.;
+            }
+            let actual = history
+                .retained_sum(keep, 4)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert_eq!(actual, [expected], "start={start_pos} keep={keep}");
+        }
+        assert!(history.retained_sum(9, 4).is_err());
+    }
+    Ok(())
 }

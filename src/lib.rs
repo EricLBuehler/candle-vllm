@@ -343,6 +343,7 @@ pub struct GpuMemoryBudget {
 }
 
 pub struct WorkspaceBudgetParams {
+    pub use_flashinfer_workspace: bool,
     pub hidden_size: usize,
     pub num_attention_heads: usize,
     pub num_kv_layers: usize,
@@ -387,6 +388,7 @@ impl WorkspaceBudgetParams {
         Self {
             hidden_size: config.hidden_size,
             num_attention_heads: config.num_attention_heads,
+            use_flashinfer_workspace: config.uses_flashinfer(num_shards),
             num_kv_layers: config.kv_cache_num_layers().max(1),
             head_dim: config.get_head_size(),
             prefill_chunk_size,
@@ -401,7 +403,7 @@ impl WorkspaceBudgetParams {
 }
 
 pub fn compute_workspace_budget(params: &WorkspaceBudgetParams) -> GpuMemoryBudget {
-    let flashinfer_bytes: usize = if cfg!(feature = "flashinfer") {
+    let flashinfer_bytes: usize = if params.use_flashinfer_workspace {
         (512 + 128) * 1024 * 1024
     } else {
         0
@@ -640,6 +642,15 @@ pub fn detect_kvcache_mem_gpu_mb_for_devices_with_workspace(
     workspace: Option<&GpuMemoryBudget>,
 ) -> Result<usize> {
     let mut min_budget_mb: Option<usize> = None;
+    // GGUF conversion and vision loading can leave gigabytes of reusable
+    // scratch buffers. Release them before measuring space for persistent KV.
+    #[cfg(feature = "metal")]
+    for device in devices {
+        if let Device::Metal(metal) = device {
+            device.synchronize()?;
+            metal.drop_unused_buffers()?;
+        }
+    }
     let reports = query_device_memory_for_devices(devices)?;
     let workspace_bytes = workspace.map_or(0, |w| w.total_bytes);
 

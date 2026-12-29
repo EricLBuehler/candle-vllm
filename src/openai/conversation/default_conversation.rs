@@ -201,6 +201,32 @@ const REASONING_BLOCK_PAIRS: [(&str, &str); 6] = [
     ("<|channel>", "<channel|>"),
 ];
 
+/// GGUF tokenizers mark Mistral's reasoning boundaries as special. Preserve
+/// those two delimiters until the response parser splits the answer, while
+/// still suppressing other special tokens such as EOS.
+pub(crate) fn decode_chat_output(tokenizer: &Tokenizer, ids: &[u32]) -> tokenizers::Result<String> {
+    let (Some(open), Some(close)) = (
+        tokenizer.token_to_id("[THINK]"),
+        tokenizer.token_to_id("[/THINK]"),
+    ) else {
+        return tokenizer.decode(ids, true);
+    };
+    let mut text = String::new();
+    let mut start = 0;
+    for (i, &id) in ids.iter().enumerate() {
+        if id == open || id == close {
+            text.push_str(&tokenizer.decode(&ids[start..i], true)?);
+            text.push_str(if id == open { "[THINK]" } else { "[/THINK]" });
+            start = i + 1;
+        }
+    }
+    if start == 0 {
+        return tokenizer.decode(ids, true);
+    }
+    text.push_str(&tokenizer.decode(&ids[start..], true)?);
+    Ok(text)
+}
+
 /// Extract reasoning content from assistant message content.
 ///
 /// Collects text from ALL `<think>...</think>` blocks and returns the
@@ -216,6 +242,10 @@ const REASONING_BLOCK_PAIRS: [(&str, &str); 6] = [
 pub fn extract_reasoning_content(content: &str) -> Option<(String, String)> {
     for &(open, close) in &REASONING_BLOCK_PAIRS {
         if !content.contains(close) {
+            // A token limit can interrupt the model before the answer starts.
+            if let Some(partial) = content.strip_prefix(open) {
+                return Some((partial.trim_matches('\n').to_owned(), String::new()));
+            }
             continue;
         }
 
@@ -1215,6 +1245,30 @@ You are MiniMax.
             !rendered.contains(double_pattern),
             "No double-think pattern. Got:\n{}",
             rendered
+        );
+    }
+
+    #[test]
+    fn mistral_gguf_preserves_reasoning_boundaries_but_skips_eos() {
+        use tokenizers::{models::wordlevel::WordLevel, AddedToken};
+        let mut tokenizer = Tokenizer::new(WordLevel::default());
+        tokenizer.add_special_tokens(&[
+            AddedToken::from("[THINK]", true),
+            AddedToken::from("[/THINK]", true),
+            AddedToken::from("</s>", true),
+        ]);
+        tokenizer.add_tokens(&[AddedToken::from("Paris", false)]);
+        let ids = ["[THINK]", "Paris", "[/THINK]", "Paris", "</s>"]
+            .map(|token| tokenizer.token_to_id(token).unwrap());
+        let output = decode_chat_output(&tokenizer, &ids).unwrap();
+        assert_eq!(
+            extract_reasoning_content(&output),
+            Some(("Paris".into(), "Paris".into()))
+        );
+        let partial = decode_chat_output(&tokenizer, &ids[..2]).unwrap();
+        assert_eq!(
+            extract_reasoning_content(&partial),
+            Some(("Paris".into(), String::new()))
         );
     }
 

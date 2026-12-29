@@ -602,8 +602,8 @@ impl LLMEngine {
         if guard.pipelines.insert(0, pipeline_entry).is_some() {
             candle_core::bail!("pipeline for daemon rank 0 was replaced while detached");
         }
-        if prepared.metadata.is_prefill {
-            Self::append_dflash_prompt_context(
+        if prepared.metadata.is_prefill || guard.get_pipeline(0).unwrap().0.uses_existing_anchor() {
+            Self::append_dflash_context(
                 guard.get_pipeline(0).unwrap().0.as_ref(),
                 &prepared.metadata,
                 &layer_hiddens,
@@ -650,7 +650,8 @@ impl LLMEngine {
             let target_hidden = drafter
                 .build_draft_context(seq_id)?
                 .ok_or_else(|| candle_core::Error::msg("daemon DFlash2 context cache is empty"))?;
-            let draft_tokens = pipeline.dflash_draft_tokens(&target_hidden, anchor_token)?;
+            let draft_tokens =
+                pipeline.dflash_draft_tokens(seq_id, &target_hidden, anchor_token)?;
             if draft_tokens.is_empty() {
                 return Ok(());
             }
@@ -863,6 +864,29 @@ impl LLMEngine {
             });
     }
 
+    pub(super) fn send_dflash(&self, message: MessageType) -> Result<()> {
+        self.daemon_manager
+            .write()
+            .as_mut()
+            .ok_or_else(|| candle_core::Error::msg("Missing DFlash2 worker channel"))?
+            .send_message(&message)
+            .map_err(candle_core::Error::wrap)
+    }
+
+    fn daemon_draft_block(&self, seq_id: usize, anchor: u32) -> Result<()> {
+        let (pipeline, _) = self.get_pipeline(0).unwrap();
+        let draft = pipeline
+            .dflash_drafter
+            .as_ref()
+            .ok_or_else(|| candle_core::Error::msg("Missing daemon DFlash2 drafter"))?;
+        let context = draft
+            .build_draft_context(seq_id)?
+            .ok_or_else(|| candle_core::Error::msg("Missing daemon DFlash2 context"))?;
+        let _mode = crate::openai::models::linear::set_linear_is_prefill(false);
+        pipeline.dflash_draft_tokens(seq_id, &context, anchor)?;
+        Ok(())
+    }
+
     fn broadcast_dflash_step1(&self, payload: &ForwardPayload) {
         let mut dm = self.daemon_manager.write();
         let _ = dm
@@ -914,9 +938,6 @@ impl LLMEngine {
         };
         for &id in seq_ids {
             pipeline.release_sequence_state(id);
-            if let Some(drafter) = pipeline.dflash_drafter.as_ref() {
-                drafter.clear_seq_hidden(id);
-            }
         }
     }
 
@@ -966,6 +987,9 @@ impl LLMEngine {
         engine: &Arc<RwLock<Self>>,
         scheduled: &VecDeque<Arc<SequenceGroup>>,
     ) -> Result<super::BatchExecution> {
+        if let Some(batch) = engine.read().try_dflash_block(scheduled, 0)? {
+            return Ok(batch);
+        }
         let (
             pipeline_entry,
             tokens,
@@ -989,6 +1013,7 @@ impl LLMEngine {
             let device = pipeline.device();
             let model_name = pipeline.name().to_string();
             let use_dflash = guard.speculative_slots_reserved
+                && !pipeline.uses_existing_anchor()
                 && pipeline.has_dflash()
                 && !is_prompt_request
                 && !is_embedding
@@ -1047,7 +1072,11 @@ impl LLMEngine {
             if guard.num_shards > 1 {
                 let payload =
                     Self::build_forward_payload_from_scheduler(&guard, scheduled, &prepared)?;
-                if use_dflash || (pipeline.has_dflash() && is_prompt_request && !is_embedding) {
+                if use_dflash
+                    || (pipeline.has_dflash()
+                        && (is_prompt_request || pipeline.uses_existing_anchor())
+                        && !is_embedding)
+                {
                     guard.broadcast_dflash_step1(&payload);
                 } else if use_mtp {
                     guard.broadcast_mtp_step1(&payload);
@@ -1224,7 +1253,7 @@ impl LLMEngine {
                                 candle_core::Error::msg("DFlash2 context cache is empty")
                             })?;
                         let draft_tokens =
-                            pipeline.dflash_draft_tokens(&target_hidden, anchor_token)?;
+                            pipeline.dflash_draft_tokens(seq_id, &target_hidden, anchor_token)?;
                         if draft_tokens.is_empty() {
                             mtp_results = Some(anchor_result);
                             Ok(Tensor::zeros((1, 1), DType::F32, pipeline.device())?)
@@ -1251,6 +1280,14 @@ impl LLMEngine {
                                     &all_logits,
                                     &draft_tokens,
                                 )?;
+                            drafter.record_step(
+                                seq_id,
+                                &verify_result,
+                                verify_result.num_accepted + 2,
+                                0,
+                                0,
+                                None,
+                            );
                             crate::openai::models::qwen3_5_mtp::dflash_stats_update(
                                 verify_result.num_proposed,
                                 verify_result.num_accepted,
@@ -1455,7 +1492,10 @@ impl LLMEngine {
                         Ok(Tensor::zeros((1, 1), DType::F32, pipeline.device())?)
                     }
                 }
-            } else if pipeline.has_dflash() && metadata.is_prefill && !is_embedding {
+            } else if pipeline.has_dflash()
+                && (metadata.is_prefill || pipeline.uses_existing_anchor())
+                && !is_embedding
+            {
                 let drafter = pipeline
                     .dflash_drafter
                     .as_ref()
@@ -1468,7 +1508,7 @@ impl LLMEngine {
                     &metadata,
                     drafter.target_layer_ids(),
                 )?;
-                Self::append_dflash_prompt_context(pipeline, &metadata, &layer_hiddens)?;
+                Self::append_dflash_context(pipeline, &metadata, &layer_hiddens)?;
                 Ok(logits)
             } else if is_embedding {
                 pipeline.forward_embedding(
@@ -1508,6 +1548,7 @@ impl LLMEngine {
             e.bind_rank_to_thread(0);
         }
         tracing::warn!("Daemon process entering stateless forward-only loop");
+        let mut pending_dflash = None;
 
         loop {
             let msg = {
@@ -1541,6 +1582,45 @@ impl LLMEngine {
                         &verify_payload,
                     ) {
                         tracing::error!("Daemon MTP step2 failed: {:?}", e);
+                    }
+                }
+                Ok(MessageType::RunDFlashDraft { seq_id, anchor }) => {
+                    if let Err(e) = engine.read().daemon_draft_block(seq_id, anchor) {
+                        tracing::error!("Daemon DFlash2 proposal failed: {e}");
+                    }
+                }
+                Ok(MessageType::VerifyDFlashBlock {
+                    seq_id,
+                    start,
+                    ids,
+                    table,
+                }) => {
+                    pending_dflash = match engine
+                        .read()
+                        .verify_dflash_block(0, seq_id, start, &ids, &table)
+                    {
+                        Ok((_, projected)) => Some((seq_id, projected)),
+                        Err(e) => {
+                            tracing::error!("Daemon DFlash2 verification failed: {e}");
+                            None
+                        }
+                    };
+                }
+                Ok(MessageType::CommitDFlashBlock { seq_id, accepted }) => {
+                    if let Some((_, projected)) =
+                        pending_dflash.take().filter(|(id, _)| *id == seq_id)
+                    {
+                        if let Err(e) = engine
+                            .read()
+                            .get_pipeline(0)
+                            .unwrap()
+                            .0
+                            .commit_dflash_block(seq_id, &projected, accepted)
+                        {
+                            tracing::error!("Daemon DFlash2 commit failed: {e}");
+                        }
+                    } else {
+                        tracing::error!("Missing DFlash2 verification for sequence {seq_id}");
                     }
                 }
                 Ok(MessageType::RunDFlashStep1(payload)) => {

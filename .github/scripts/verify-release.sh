@@ -31,8 +31,19 @@ done
 if [[ "$arch" == x64 ]]; then
   verify_tarball darwin-arm64-metal
   expected=$((expected + 1))
+  for sm in 75 86 89 120; do
+    zip="candle-vllm-$VERSION-windows-x64-sm$sm.zip"
+    [[ -s "$zip" ]] || { echo "Missing $zip" >&2; exit 1; }
+    unzip -tq "$zip"
+    for file in candle-vllm.exe LICENSE.txt CUDA-LICENSE.txt cudart64_13.dll cublas64_13.dll \
+                cublasLt64_13.dll curand64_10.dll nvJitLink_130_0.dll nvrtc64_130_0.dll nvrtc-builtins64_130.dll; do
+      unzip -Z1 "$zip" "$file" >/dev/null
+    done
+    unzip -p "$zip" build.txt | grep -Fq "SM $sm,"
+    expected=$((expected + 1))
+  done
 fi
-packages=(*.tar.gz *.deb)
+packages=(*.tar.gz *.deb *.zip)
 if (( ${#packages[@]} != expected )); then
   echo "Unexpected release files: ${packages[*]}" >&2
   exit 1

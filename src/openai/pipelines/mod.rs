@@ -1,7 +1,7 @@
 use crate::openai::sampling_params::Logprobs;
 use candle_core::{Device, Result, Tensor, WithDType};
-use dirs;
 use either::Either;
+use hf_hub::api::sync::ApiBuilder;
 use std::collections::HashMap;
 use std::{env, fs};
 /// The LLMEngine is effectively a wrapper around a ModulePipeline. It contains a Scheduler and a CacheEngine
@@ -99,28 +99,67 @@ macro_rules! graph_model_wrapper {
     };
 }
 
-pub(crate) fn get_token(hf_token: Option<String>, hf_token_path: Option<String>) -> Result<String> {
-    Ok(match (hf_token, hf_token_path) {
-        (Some(envvar), None) => env::var(envvar)
-            .map_err(candle_core::Error::wrap)?
-            .trim()
-            .to_string(),
-        (None, Some(path)) => fs::read_to_string(path)
-            .map_err(candle_core::Error::wrap)?
-            .trim()
-            .to_string(),
-        (None, None) => fs::read_to_string(format!(
-            "{}/.cache/huggingface/token",
-            dirs::home_dir().unwrap().display()
-        ))
-        .map_err(candle_core::Error::wrap)?
-        .trim()
-        .to_string(),
-        (Some(_), Some(path)) => fs::read_to_string(path)
-            .map_err(candle_core::Error::wrap)?
-            .trim()
-            .to_string(),
-    })
+fn hub_builder(endpoint: Option<&str>) -> ApiBuilder {
+    let mut builder = ApiBuilder::from_cache(hf_hub::Cache::from_env());
+    if let Some(path) = env::var_os("HF_HUB_CACHE") {
+        builder = builder.with_cache_dir(path.into());
+    }
+    if let Some(url) = endpoint
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+    {
+        // A mirror should not receive credentials cached for huggingface.co.
+        if url != "https://huggingface.co" {
+            builder = builder.with_token(None);
+        }
+        builder = builder.with_endpoint(url.to_owned());
+    }
+    builder
+}
+
+fn hub_api(
+    progress: bool,
+    token_var: Option<String>,
+    token_path: Option<String>,
+) -> Result<hf_hub::api::sync::Api> {
+    let mut builder = hub_builder(env::var("HF_ENDPOINT").ok().as_deref()).with_progress(progress);
+    let token = match (token_var, token_path) {
+        (_, Some(path)) => Some(fs::read_to_string(path)?),
+        (Some(var), None) => Some(env::var(var).map_err(candle_core::Error::wrap)?),
+        (None, None) => None,
+    };
+    if let Some(token) = token {
+        builder = builder.with_token(Some(token.trim().to_owned()));
+    }
+    builder.build().map_err(candle_core::Error::wrap)
+}
+
+#[cfg(test)]
+mod hub_tests {
+    #[test]
+    fn hub_endpoint_applies_to_metadata_and_files() {
+        for (setting, base) in [
+            (
+                Some(" https://example.org/mirror/ "),
+                "https://example.org/mirror",
+            ),
+            (Some(""), "https://huggingface.co"),
+            (None, "https://huggingface.co"),
+        ] {
+            let repo = super::hub_builder(setting)
+                .build()
+                .unwrap()
+                .model("org/test".into());
+            assert_eq!(
+                repo.url("config.json"),
+                format!("{base}/org/test/resolve/main/config.json")
+            );
+            assert_eq!(
+                repo.info_request().url(),
+                format!("{base}/api/models/org/test/revision/main")
+            );
+        }
+    }
 }
 
 /// Per-request state for tokenizers' DecodeStream. Borrow the engine's
