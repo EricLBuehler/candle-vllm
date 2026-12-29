@@ -36,7 +36,7 @@ curl -sSL https://ericlbuehler.github.io/candle-vllm/install.sh | bash
 
 Run the following command in PowerShell. The installer detects the GPU and verifies the release ZIP. See the [Windows installation guide](docs/windows.md) or [WSL2 setup](docs/wsl.md).
 ```powershell
-irm https://github.com/EricLBuehler/candle-vllm/releases/latest/download/install.ps1 | iex
+irm https://ericlbuehler.github.io/candle-vllm/install.ps1 | iex
 ```
 
 To use a Hugging Face mirror, set `HF_ENDPOINT` to its base URL. The setting applies to model files, tokenizers, chat templates, draft checkpoints and GGUF shards.

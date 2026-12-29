@@ -6,10 +6,10 @@ Use the x64 MSVC Rust toolchain with a single GeForce GPU. candle-vllm builds Ca
 
 Install an NVIDIA driver compatible with CUDA 13 and the [x64 Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist). The Windows CLI packages include the CUDA runtime libraries. You can run them without installing the CUDA Toolkit, Visual Studio or Python.
 
-Run the [installer](../.github/scripts/install.ps1) in x64 PowerShell.
+Run the following commands in x64 PowerShell.
 
 ```powershell
-irm https://github.com/EricLBuehler/candle-vllm/releases/latest/download/install.ps1 | iex
+irm https://ericlbuehler.github.io/candle-vllm/install.ps1 | iex
 candle-vllm --version
 ```
 

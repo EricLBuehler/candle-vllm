@@ -36,7 +36,7 @@ curl -sSL https://ericlbuehler.github.io/candle-vllm/install.sh | bash
 
 在 PowerShell 中运行以下命令。安装脚本会检测显卡型号并校验下载的 ZIP 文件。详见 [Windows 安装与编译](docs/windows.md) 和 [WSL2 配置](docs/wsl.md)。
 ```powershell
-irm https://github.com/EricLBuehler/candle-vllm/releases/latest/download/install.ps1 | iex
+irm https://ericlbuehler.github.io/candle-vllm/install.ps1 | iex
 ```
 
 如需使用 Hugging Face 镜像，请将 `HF_ENDPOINT` 设为镜像的根地址。模型、分词器、聊天模板、草稿模型和 GGUF 分片均使用该地址。

@@ -259,6 +259,13 @@ jobs:
           sed -e "s|__VERSION__|${VERSION}|g" -e "s|__REPO__|${GITHUB_REPOSITORY}|g" \
             .github/scripts/install.ps1 > dist/install.ps1
 
+      - name: Share the PowerShell installer with GitHub Pages
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: dist/install.ps1
+          if-no-files-found: error
+
       - name: Generate SHA256SUMS
         run: |
           cd dist
@@ -285,7 +292,7 @@ jobs:
             dist/SHA256SUMS
 
   # ---------------------------------------------------------------------------
-  # Publish documentation site + install script to GitHub Pages
+  # Publish documentation and installers to GitHub Pages
   # ---------------------------------------------------------------------------
   publish-pages:
     name: publish-pages
@@ -543,6 +550,12 @@ jobs:
           sed -i "s|__OWNER__|${OWNER_LC}|g" site/install.sh
           sed -i 's/^          //' site/install.sh
           chmod +x site/install.sh
+
+      - name: Publish the release installer alongside install.sh
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-installer
+          path: site
 
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
