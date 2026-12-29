@@ -286,6 +286,8 @@ TurboQuant compresses the KV cache using Walsh-Hadamard transform for higher thr
 | `turbo4` | 4-bit K + 4-bit V | ~3.7x | Balanced quality and memory savings |
 | `turbo3` | 3-bit K + 4-bit V | ~4.7x | Maximum memory savings |
 
+On Metal, `--kvcache-dtype q8_0` stores each group of 32 keys or values in 34 bytes, including the scale. It requires flash attention with head dimensions divisible by 32 and no larger than 256.
+
 ```bash
 # Turbo4 (4-bit KV cache, ~3.7x compression)
 candle-vllm --w /data/Qwen3.5-27B-FP8/ --kvcache-dtype turbo4
@@ -420,7 +422,7 @@ MAP_NUMA_NODE=0,0,0,0 numactl --cpunodebind=0 --membind=0 candle-vllm --d 0,1,2,
 | `--f` | GGUF file or subfolder: `--m repo --f file.gguf` (exact file), `--m repo --f subfolder` (all GGUFs in path), or local GGUF path |
 | `--dtype` | Data type (`bf16`, `f16`) |
 | `--isq` | In-situ quantization: `q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0`, `q2k`, `q3k`, `q4k`, `q5k`, `q6k` |
-| `--kvcache-dtype` | KV cache quantization: `auto`, `fp8`, `turbo8`, `turbo4`, `turbo3` |
+| `--kvcache-dtype` | KV cache quantization: `auto`, `fp8`, `turbo8`, `turbo4`, `turbo3`, `q8_0` (Metal) |
 | `--kv-fraction` | Auto-size KV cache as fraction of remaining GPU memory (default `0.6`) |
 | `--mem` | Fixed KV cache budget in MB |
 | `--prefill-chunk-size` | Prefill chunk size (default 8K, `0` to disable) |

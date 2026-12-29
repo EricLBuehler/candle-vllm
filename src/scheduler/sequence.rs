@@ -3,7 +3,6 @@ use std::{
     sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
-use super::block_engine::LogicalTokenBlock;
 use crate::openai::multimodal::ImageData;
 use crate::openai::sampling_params::{Logprobs, SamplingParams};
 use crate::openai::streaming::ChatResponse;
@@ -83,7 +82,7 @@ impl SequenceData {
 pub struct _Sequence {
     data: RwLock<SequenceData>,
     seq_id: usize,
-    logical_token_blocks: Vec<LogicalTokenBlock>,
+    pending_kv: bool,
     block_size: usize,
 }
 
@@ -94,33 +93,38 @@ impl _Sequence {
         block_size: usize,
         images: Option<ImageData>,
     ) -> Self {
-        let mut this = Self {
+        Self {
             data: RwLock::new(SequenceData::new(prompt_token_ids.clone(), images)),
             seq_id,
-            logical_token_blocks: Vec::new(),
+            pending_kv: false,
             block_size,
-        };
-        this.append_tokens_to_blocks(prompt_token_ids);
-        this
-    }
-
-    pub fn add_token(&mut self, logprobs: Logprobs) {
-        self.append_token_to_blocks(logprobs.token);
-        self.deref_mut().append_token_id(logprobs);
-    }
-
-    pub fn blocks_to_add_new_tok(&self) -> usize {
-        let last = self.logical_token_blocks.last();
-        if !last.is_some_and(|last| last.is_full() || last.is_empty()) {
-            // If we have space
-            0
-        } else {
-            1
         }
     }
 
+    pub fn add_token(&mut self, logprobs: Logprobs) {
+        self.pending_kv = true;
+        self.deref_mut().append_token_id(logprobs);
+    }
+
+    // Sampling appends a token before the next forward writes its KV.
+    pub fn computed_len(&self) -> usize {
+        self.get_len().saturating_sub(usize::from(self.pending_kv))
+    }
+
+    pub fn mark_computed(&mut self) {
+        self.pending_kv = false;
+    }
+
+    pub fn blocks_to_add_new_tok(&self) -> usize {
+        usize::from(self.get_len() % self.block_size == 0)
+    }
+
     pub fn get_logical_token_blocks(&self) -> usize {
-        self.logical_token_blocks.len()
+        self.get_len().div_ceil(self.block_size)
+    }
+
+    pub fn append_prompt_slice(&self, output: &mut Vec<u32>, range: std::ops::Range<usize>) {
+        output.extend_from_slice(&self.deref().prompt_token_ids[range]);
     }
 
     pub fn get_id(&self) -> usize {
@@ -138,6 +142,18 @@ impl _Sequence {
     pub fn get_len(&self) -> usize {
         let dref = self.deref();
         dref.prompt_token_ids.len() + dref.output_token_ids.len()
+    }
+
+    pub fn penalty_context(&self, window: usize) -> Vec<u32> {
+        let data = self.deref();
+        let output = &data.output_token_ids;
+        if output.len() <= window {
+            return Vec::new();
+        }
+        output[output.len() - window..]
+            .iter()
+            .map(|t| t.token)
+            .collect()
     }
 
     pub fn get_token_ids(&self) -> Vec<u32> {
@@ -197,33 +213,6 @@ impl _Sequence {
     /// Clones the internal logprobs.
     pub fn get_output_tokens(&self) -> Vec<Logprobs> {
         self.deref().output_token_ids.clone() // TODO(EricLBuehler): Better way to do this?
-    }
-
-    fn append_tokens_to_blocks(&mut self, tokens: &Vec<u32>) {
-        for tok in tokens {
-            self.append_token_to_blocks(*tok);
-        }
-    }
-
-    fn append_token_to_blocks(&mut self, token: u32) {
-        let last = self.logical_token_blocks.last_mut();
-        match last {
-            Some(last) => {
-                last.append_token_id(token);
-            }
-            _ => {
-                self.logical_token_blocks
-                    .push(LogicalTokenBlock::new(self.block_size));
-                self.logical_token_blocks
-                    .last_mut()
-                    .unwrap()
-                    .append_token_id(token);
-            }
-        }
-        if self.logical_token_blocks.last().as_ref().unwrap().is_full() {
-            self.logical_token_blocks
-                .push(LogicalTokenBlock::new(self.block_size));
-        }
     }
 
     pub fn get_num_cached_tokens(&self) -> usize {
@@ -483,6 +472,28 @@ mod tests {
     fn test_sequence(len: usize) -> _Sequence {
         let tokens = (0..len as u32).collect::<Vec<_>>();
         _Sequence::new(&tokens, 0, 64, None)
+    }
+
+    #[test]
+    fn penalties_use_only_the_generated_window_after_warmup() {
+        let mut seq = test_sequence(100);
+        for token in [3, 4] {
+            seq.add_token(super::Logprobs {
+                token,
+                logprob: 0.,
+                bytes: String::new(),
+                top_logprobs: Vec::new(),
+            });
+        }
+        assert!(seq.penalty_context(2).is_empty());
+        seq.add_token(super::Logprobs {
+            token: 5,
+            logprob: 0.,
+            bytes: String::new(),
+            top_logprobs: Vec::new(),
+        });
+        assert_eq!(seq.penalty_context(2), [4, 5]);
+        assert!(seq.penalty_context(0).is_empty());
     }
 
     #[test]

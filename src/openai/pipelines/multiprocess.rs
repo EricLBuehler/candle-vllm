@@ -111,37 +111,24 @@ impl LLMEngine {
                 sequence_ids.push(seq_id);
 
                 if is_prefill {
-                    let prompt_ids = seq.deref_mut().get_token_ids();
                     let num_cached_tokens = seq.deref().get_num_cached_tokens();
                     let chunk_size = engine
                         .prefill_chunk_size
                         .unwrap_or(super::PREFILL_CHUNK_SIZE);
                     let num_tokens = seq.deref().prefill_chunk_tokens(chunk_size);
                     context_lens_vec.push((num_cached_tokens + num_tokens) as u32);
-                    input_ids.extend(
-                        prompt_ids[num_cached_tokens..num_cached_tokens + num_tokens].to_vec(),
-                    );
-                    positions.extend(
-                        (num_cached_tokens as i64..(num_cached_tokens + num_tokens) as i64)
-                            .collect::<Vec<_>>(),
-                    );
+                    let end = num_cached_tokens + num_tokens;
+                    seq.deref()
+                        .append_prompt_slice(&mut input_ids, num_cached_tokens..end);
+                    positions.extend(num_cached_tokens as i64..end as i64);
                     let table = engine.scheduler.block_engine.block_tables.get(&seq_id);
                     if let Some(table) = table {
-                        let table: Vec<usize> = table
-                            .iter()
-                            .map(|block| block.deref_mut().block_id)
-                            .collect();
-                        for i in num_cached_tokens..num_cached_tokens + num_tokens {
-                            if i / engine.cache_config.block_size >= table.len() {
-                                slot_mapping_vec.push(super::_PAD_SLOT_ID);
-                            } else {
-                                let block_number = table[i / engine.cache_config.block_size];
-                                let block_offset = i % engine.cache_config.block_size;
-                                let slot =
-                                    block_number * engine.cache_config.block_size + block_offset;
-                                slot_mapping_vec.push(slot as i64);
-                            }
-                        }
+                        Self::append_prefill_slots(
+                            &mut slot_mapping_vec,
+                            num_cached_tokens..end,
+                            engine.cache_config.block_size,
+                            |i| table.get(i).map(|b| b.deref_mut().block_id),
+                        )?;
                     } else {
                         slot_mapping_vec.extend([super::_PAD_SLOT_ID].repeat(num_tokens));
                     }
@@ -993,12 +980,14 @@ impl LLMEngine {
             let (pipeline, _) = guard.get_pipeline(0).unwrap();
             let device = pipeline.device();
             let model_name = pipeline.name().to_string();
-            let use_dflash = pipeline.has_dflash()
+            let use_dflash = guard.speculative_slots_reserved
+                && pipeline.has_dflash()
                 && !is_prompt_request
                 && !is_embedding
                 && scheduled.len() == 1
                 && scheduled[0].sampling_params.mcp_mode.is_none();
-            let use_mtp = !use_dflash
+            let use_mtp = guard.speculative_slots_reserved
+                && !use_dflash
                 && pipeline.has_mtp()
                 && !is_prompt_request
                 && !is_embedding
@@ -1046,13 +1035,19 @@ impl LLMEngine {
                 }
             }
 
-            let payload = Self::build_forward_payload_from_scheduler(&guard, scheduled, &prepared)?;
-            let spec_context = if use_mtp || use_dflash {
-                if use_dflash {
+            // Single-rank NCCL runs have no worker to receive the host payload.
+            if guard.num_shards > 1 {
+                let payload =
+                    Self::build_forward_payload_from_scheduler(&guard, scheduled, &prepared)?;
+                if use_dflash || (pipeline.has_dflash() && is_prompt_request && !is_embedding) {
                     guard.broadcast_dflash_step1(&payload);
-                } else {
+                } else if use_mtp {
                     guard.broadcast_mtp_step1(&payload);
+                } else {
+                    guard.broadcast_forward(&payload);
                 }
+            }
+            let spec_context = if use_mtp || use_dflash {
                 let seq = Self::primary_sequence(&scheduled[0]);
                 let seq_id = seq.deref().get_id();
                 let seq_len = seq.deref().get_len();
@@ -1116,11 +1111,6 @@ impl LLMEngine {
                     verify_payload,
                 ))
             } else {
-                if pipeline.has_dflash() && is_prompt_request && !is_embedding {
-                    guard.broadcast_dflash_step1(&payload);
-                } else {
-                    guard.broadcast_forward(&payload);
-                }
                 None
             };
 
@@ -1134,10 +1124,10 @@ impl LLMEngine {
                 let seq = Self::primary_sequence(&scheduled[0]);
                 let seq_guard = seq.deref();
                 let seq_images = seq_guard.get_images();
-                let seq_token_ids = seq_guard.get_token_ids();
-                let seq_num_cached_tokens = seq_guard.get_num_cached_tokens();
-                drop(seq_guard);
                 if let Some(images) = seq_images {
+                    let seq_token_ids = seq_guard.get_token_ids();
+                    let seq_num_cached_tokens = seq_guard.get_num_cached_tokens();
+                    drop(seq_guard);
                     if scheduled.len() > 1 {
                         candle_core::bail!(
                             "multimodal prefill does not support batching multiple sequence groups"

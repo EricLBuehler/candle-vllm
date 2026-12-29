@@ -9,6 +9,26 @@ use super::{LLMEngine, PreparedInputs, Sequence, SequenceGroup, _PAD_SLOT_ID, PR
 use crate::InputMetadata;
 
 impl LLMEngine {
+    pub(super) fn append_prefill_slots(
+        slots: &mut Vec<i64>,
+        range: std::ops::Range<usize>,
+        page: usize,
+        mut block_id: impl FnMut(usize) -> Option<usize>,
+    ) -> Result<()> {
+        let mut pos = range.start;
+        while pos < range.end {
+            let block = block_id(pos / page).ok_or_else(|| {
+                candle_core::Error::msg(format!("Missing KV page for prompt position {pos}"))
+            })?;
+            let offset = pos % page;
+            let count = (page - offset).min(range.end - pos);
+            let start = (block * page + offset) as i64;
+            slots.extend(start..start + count as i64);
+            pos += count;
+        }
+        Ok(())
+    }
+
     pub(crate) fn used_blocks_for_len(
         seq_len: usize,
         block_size: usize,
@@ -132,7 +152,6 @@ impl LLMEngine {
             for seq in Self::ordered_group_sequences(group) {
                 #[cfg(feature = "flashinfer")]
                 ordered_sequences.push(Arc::clone(&seq));
-                let prompt_ids = seq.deref_mut().get_token_ids();
                 sequence_ids.push(seq.deref().get_id());
                 let num_cached_tokens = seq.deref().get_num_cached_tokens();
                 let num_tokens = seq.deref().prefill_chunk_tokens(chunk_size);
@@ -163,20 +182,14 @@ impl LLMEngine {
                 max_seqlen_q = std::cmp::max(max_seqlen_q, seqlen_q);
                 max_seqlen_k = std::cmp::max(max_seqlen_k, seqlen_k);
 
-                input_ids
-                    .extend(prompt_ids[num_cached_tokens..num_cached_tokens + num_tokens].to_vec());
-                positions.extend(
-                    (num_cached_tokens as i64..(num_cached_tokens + num_tokens) as i64)
-                        .collect::<Vec<_>>(),
-                );
+                seq.deref()
+                    .append_prompt_slice(&mut input_ids, num_cached_tokens..effective_context);
+                positions.extend(num_cached_tokens as i64..effective_context as i64);
                 #[cfg(feature = "flashinfer")]
                 {
                     let batch_idx = (sequence_ids.len() - 1) as u32;
                     batch_indices_vec.extend(std::iter::repeat(batch_idx).take(num_tokens));
-                    positions_vec.extend(
-                        (num_cached_tokens as u32..(num_cached_tokens + num_tokens) as u32)
-                            .collect::<Vec<_>>(),
-                    );
+                    positions_vec.extend(num_cached_tokens as u32..effective_context as u32);
                 }
                 let table = self
                     .scheduler
@@ -187,27 +200,13 @@ impl LLMEngine {
                     slot_mapping.extend([_PAD_SLOT_ID].repeat(num_tokens));
                     continue;
                 }
-                let table = table
-                    .unwrap()
-                    .iter()
-                    .map(|block| block.deref_mut().block_id)
-                    .collect::<Vec<_>>();
-
-                for i in num_cached_tokens..num_cached_tokens + num_tokens {
-                    let block_number = if i / self.cache_config.block_size >= table.len() {
-                        candle_core::bail!(
-                            "Block table is too small (prompt)! i={} block_size={} table_len={}",
-                            i,
-                            self.cache_config.block_size,
-                            table.len()
-                        );
-                    } else {
-                        table.get(i / self.cache_config.block_size).unwrap()
-                    };
-                    let block_offset = i % self.cache_config.block_size;
-                    let slot = block_number * self.cache_config.block_size + block_offset;
-                    slot_mapping.push(slot as i64);
-                }
+                let table = table.unwrap();
+                Self::append_prefill_slots(
+                    &mut slot_mapping,
+                    num_cached_tokens..effective_context,
+                    self.cache_config.block_size,
+                    |i| table.get(i).map(|b| b.deref_mut().block_id),
+                )?;
             }
         }
 
@@ -413,48 +412,38 @@ impl LLMEngine {
         let mut block_tables = Vec::new();
         for group in groups {
             for seq in Self::ordered_group_sequences(group) {
-                sequence_ids.push(seq.deref().get_id());
-                let last_token_id = seq.deref_mut().get_last_token_id();
-                input_ids.push(last_token_id);
-                let position = seq.deref_mut().get_len() - 1;
+                let seq = seq.deref();
+                let id = seq.get_id();
+                sequence_ids.push(id);
+                input_ids.push(seq.get_last_token_id());
+                let context_len = seq.get_len();
+                let position = context_len - 1;
                 positions.push(position as i64);
-
-                let context_len = seq.deref_mut().get_len();
                 context_lens.push(context_len as u32);
-
+                let page = self.cache_config.block_size;
                 let table = self
                     .scheduler
                     .block_engine
                     .block_tables
-                    .get(&seq.deref().get_id())
-                    .unwrap();
-                let table = table
-                    .iter()
-                    .map(|block| block.deref_mut().block_id)
-                    .collect::<Vec<_>>();
-
-                let block_number = if position / self.cache_config.block_size >= table.len() {
+                    .get(&id)
+                    .ok_or_else(|| {
+                        candle_core::Error::msg(format!(
+                            "Missing decode page table for sequence {id}"
+                        ))
+                    })?;
+                let used = context_len.div_ceil(page);
+                if used > table.len() {
                     candle_core::bail!(
-                        "Block table is too small (completion)! start_pos={} block_size={} table_len={}",
-                        position,
-                        self.cache_config.block_size,
+                        "Decode needs {used} pages for sequence {id}, got {}",
                         table.len()
                     );
-                } else {
-                    table.get(position / self.cache_config.block_size).unwrap()
-                };
-                let block_offset = position % self.cache_config.block_size;
-                let slot = block_number * self.cache_config.block_size + block_offset;
-                let slot: i64 = slot.try_into().unwrap();
-                slot_mapping.push(slot);
-
-                let used_blocks = Self::used_blocks_for_len(
-                    seq.deref().get_len(),
-                    self.cache_config.block_size,
-                    table.len(),
-                );
-                let table = table.get(..used_blocks).unwrap_or(&[]).to_vec();
-
+                }
+                let table: Vec<u32> = table
+                    .iter()
+                    .take(used)
+                    .map(|block| block.deref_mut().block_id as u32)
+                    .collect();
+                slot_mapping.push((table[used - 1] as usize * page + position % page) as i64);
                 block_tables.push(table);
             }
         }
@@ -468,15 +457,8 @@ impl LLMEngine {
         let context_lens = Tensor::from_vec(context_lens, (length,), device)?;
 
         let max_block_table_len = block_tables.iter().map(|x| x.len()).max().unwrap();
-        let block_tables = super::super::_make_tensor_with_pad(
-            block_tables
-                .iter()
-                .map(|x| x.iter().map(|x| *x as u32).collect::<Vec<_>>())
-                .collect::<Vec<_>>(),
-            max_block_table_len,
-            0,
-            device,
-        )?;
+        let block_tables =
+            super::super::_make_tensor_with_pad(block_tables, max_block_table_len, 0, device)?;
         let block_tables = block_tables.reshape(((), max_block_table_len))?;
         let mamba_slot_mapping =
             self.prepare_mamba_slot_mapping(&sequence_ids, false, rank, device)?;
@@ -601,4 +583,13 @@ impl LLMEngine {
             metadata: input_metadata,
         })
     }
+}
+
+#[test]
+fn unaligned_prefill_resumes_on_noncontiguous_pages() -> Result<()> {
+    let mut slots = vec![];
+    LLMEngine::append_prefill_slots(&mut slots, 3..10, 4, |i| [5, 1, 7].get(i).copied())?;
+    assert_eq!(slots, [23, 4, 5, 6, 7, 28, 29]);
+    assert!(LLMEngine::append_prefill_slots(&mut slots, 10..11, 4, |_| None).is_err());
+    Ok(())
 }

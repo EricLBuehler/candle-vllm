@@ -147,34 +147,58 @@ pub(crate) fn get_token(hf_token: Option<String>, hf_token_path: Option<String>)
     })
 }
 
-pub trait DecodeStreamTrait: Send + Sync {
-    fn step(&mut self, id: u32) -> Option<String>;
+/// Per-request state for tokenizers' DecodeStream. Borrow the engine's
+/// tokenizer for each step so streams need neither a vocabulary copy nor
+/// a self-referential lifetime.
+#[derive(Default)]
+pub struct StreamDecoder {
+    ids: Vec<u32>,
+    prefix: String,
+    prefix_index: usize,
 }
 
-struct StreamWithTokenizer<M, N, PT, PP, D>
-where
-    M: tokenizers::Model + Send + Sync + 'static,
-    N: tokenizers::Normalizer + Send + Sync + 'static,
-    PT: tokenizers::PreTokenizer + Send + Sync + 'static,
-    PP: tokenizers::PostProcessor + Send + Sync + 'static,
-    D: tokenizers::Decoder + Send + Sync + 'static,
-{
-    _tokenizer: Box<tokenizers::TokenizerImpl<M, N, PT, PP, D>>,
-    stream: tokenizers::DecodeStream<'static, M, N, PT, PP, D>,
-}
-
-impl<M, N, PT, PP, D> DecodeStreamTrait for StreamWithTokenizer<M, N, PT, PP, D>
-where
-    M: tokenizers::Model + Send + Sync + 'static,
-    N: tokenizers::Normalizer + Send + Sync + 'static,
-    PT: tokenizers::PreTokenizer + Send + Sync + 'static,
-    PP: tokenizers::PostProcessor + Send + Sync + 'static,
-    D: tokenizers::Decoder + Send + Sync + 'static,
-{
-    fn step(&mut self, id: u32) -> Option<String> {
-        self.stream.step(id).ok().flatten()
+impl StreamDecoder {
+    fn step(
+        &mut self,
+        tokenizer: &tokenizers::Tokenizer,
+        id: u32,
+    ) -> candle_core::Result<Option<String>> {
+        tokenizers::tokenizer::step_decode_stream(
+            tokenizer,
+            id,
+            false,
+            &mut self.ids,
+            &mut self.prefix,
+            &mut self.prefix_index,
+        )
+        .map_err(candle_core::Error::wrap)
     }
 }
 
-type DecodeStreamType = Box<dyn DecodeStreamTrait + Send + Sync>;
-type StreamDecoderMap = HashMap<usize, DecodeStreamType>;
+#[test]
+fn interleaved_streams_match_tokenizer_decoders() {
+    let model = tokenizers::models::wordlevel::WordLevel::builder()
+        .vocab(
+            ["one", "two", "three"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, word)| (word.to_string(), i as u32))
+                .collect(),
+        )
+        .build()
+        .unwrap();
+    let tokenizer = tokenizers::Tokenizer::new(model);
+    let mut streams = [StreamDecoder::default(), StreamDecoder::default()];
+    let mut reference = [
+        tokenizer.decode_stream(false),
+        tokenizer.decode_stream(false),
+    ];
+    for (row, token) in [(0, 1), (1, 2), (0, 0), (0, 2), (1, 1)] {
+        assert_eq!(
+            streams[row].step(&tokenizer, token).unwrap(),
+            reference[row].step(token).unwrap()
+        );
+    }
+}
+
+type StreamDecoderMap = HashMap<usize, StreamDecoder>;

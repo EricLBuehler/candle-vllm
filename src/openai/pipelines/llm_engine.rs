@@ -109,9 +109,10 @@ pub struct LLMEngine {
     pub senders: HashMap<String, Option<Arc<Sender<ChatResponse>>>>,
     pub completion_records: HashMap<String, (Vec<ChatChoice>, ChatCompletionUsageResponse)>,
     sequence_groups: RwLock<VecDeque<Arc<SequenceGroup>>>,
+    speculative_slots_reserved: bool,
     multi_process: bool,
     num_shards: usize,
-    waiting_tasks: RwLock<Vec<TaskData>>,
+    waiting_tasks: Vec<TaskData>,
     #[cfg(feature = "nccl")]
     pub daemon_manager: RwLock<Option<DaemonManager>>,
     prefill_chunk_size: Option<usize>,
@@ -124,6 +125,13 @@ pub struct LLMEngine {
     image_config: Option<ImageProcessConfig>,
     multiprocess_mtp_hidden: Option<Tensor>,
     multiprocess_dflash_hiddens: Option<Vec<Tensor>>,
+}
+
+impl Drop for LLMEngine {
+    fn drop(&mut self) {
+        // Wake the idle worker so it can observe that its weak handle expired.
+        self.notify.notify_one();
+    }
 }
 
 impl LLMEngine {
@@ -302,9 +310,11 @@ impl LLMEngine {
     }
 
     fn primary_sequence(group: &Arc<SequenceGroup>) -> Arc<Sequence> {
-        Self::ordered_group_sequences(group)
-            .into_iter()
-            .next()
+        group
+            .get_seqs()
+            .iter()
+            .min_by_key(|(id, _)| *id)
+            .map(|(_, seq)| Arc::clone(seq))
             .expect("sequence group must contain at least one sequence")
     }
 
@@ -900,9 +910,10 @@ impl LLMEngine {
             notify: notify.clone(),
             completion_records: HashMap::new(),
             sequence_groups: RwLock::new(VecDeque::new()),
+            speculative_slots_reserved: false,
             multi_process,
             num_shards,
-            waiting_tasks: RwLock::new(Vec::<TaskData>::new()),
+            waiting_tasks: Vec::new(),
             #[cfg(feature = "nccl")]
             daemon_manager: RwLock::new(daemon_manager),
             sync_notifies: HashMap::new(),
@@ -965,15 +976,21 @@ impl LLMEngine {
                     return;
                 }
 
+                let weak = Arc::downgrade(&engine);
+                drop(engine);
                 loop {
-                    if engine.read().exit_flag.load(Ordering::Relaxed) {
-                        break;
-                    }
                     notify.notified().await;
+                    let Some(engine) = weak.upgrade() else { return };
                     if engine.read().exit_flag.load(Ordering::Relaxed) {
+                        #[cfg(feature = "nccl")]
+                        if multi_process {
+                            engine.read().broadcast_shutdown();
+                        }
                         break;
                     }
-                    let _ = tokio::time::sleep(tokio::time::Duration::from_millis(holding_time as u64)).await;
+                    if holding_time > 0 {
+                        tokio::time::sleep(tokio::time::Duration::from_millis(holding_time as u64)).await;
+                    }
 
                     if !multi_process {
                         Self::sync_threaded_waiting_tasks_before_cycle(&engine);
@@ -1055,11 +1072,6 @@ impl LLMEngine {
                     );
                 }
 
-                #[cfg(feature = "nccl")]
-                if multi_process {
-                    let e = engine.read();
-                    e.broadcast_shutdown();
-                }
             });
         });
 
@@ -1076,53 +1088,39 @@ impl LLMEngine {
         Ok(engine_clone)
     }
 
-    fn move_waiting_tasks_to_scheduler(&mut self) -> Vec<TaskData> {
-        let send_tasks = {
-            let waiting_tasks = self.waiting_tasks.write();
-            waiting_tasks.clone()
-        };
-
-        let mut active_tasks = Vec::with_capacity(send_tasks.len());
-        for task in send_tasks {
-            let disconnected = self
+    fn move_waiting_tasks_to_scheduler(&mut self) {
+        for task in std::mem::take(&mut self.waiting_tasks) {
+            let sender = self
                 .senders
-                .get(&task.request_id)
-                .and_then(|sender| sender.as_ref())
-                .is_some_and(|sender| sender.is_closed());
-            if disconnected {
+                .remove(&task.request_id)
+                .flatten()
+                .map(|sender| (*sender).clone());
+            if sender.as_ref().is_some_and(|s| s.is_closed()) {
                 warn!(
                     "Dropping disconnected streaming request {} before scheduling",
                     task.request_id
                 );
                 continue;
             }
-            active_tasks.push(task);
-        }
-
-        for task in &active_tasks {
-            let sender: Option<Sender<ChatResponse>> = self
-                .senders
-                .get(&task.request_id)
-                .and_then(|opt_arc_sender| opt_arc_sender.as_ref().map(|arc| arc.as_ref().clone()));
             let mut seq_group = self.create_sequence_group(
                 task.seq_id,
                 task.group_id,
                 &task.prompt,
-                task.images.clone(),
+                task.images,
                 &task.request_id,
                 task.created,
                 &task.sampling_params,
                 task.use_logprobs,
                 task.is_embedding,
-                task.encoding_format.clone(),
-                task.embedding_type.clone(),
-                task.tools.clone(),
-                task.tool_choice.clone(),
+                task.encoding_format,
+                task.embedding_type,
+                task.tools,
+                task.tool_choice,
                 sender,
                 task.include_usage,
             );
             if task.prefilled_reasoning_end.is_some() {
-                seq_group.active_reasoning_end = task.prefilled_reasoning_end.clone();
+                seq_group.active_reasoning_end = task.prefilled_reasoning_end;
             }
             if let Some(replay_ids) = self.match_prompt_replay_candidate(&task.prompt) {
                 seq_group.prompt_replay_token_ids = Some(replay_ids);
@@ -1130,9 +1128,6 @@ impl LLMEngine {
             tracing::debug!("Main process: add_sequence to group {}", task.group_id);
             self.scheduler.add_sequence(seq_group);
         }
-
-        self.waiting_tasks.write().clear();
-        active_tasks
     }
 
     pub fn get_pipeline(&self, rank: usize) -> Option<&(Box<DefaultPipeline>, CacheEngine)> {
@@ -1686,6 +1681,7 @@ impl LLMEngine {
         self.release_sequence_states(&pending_runner_releases);
         if !scheduler_outputs.ignored_seq_groups.is_empty() {
             for group in scheduler_outputs.ignored_seq_groups.iter() {
+                self.finish_request_with_error(group);
                 if let Some(sender) = &group.sender {
                     let _ = sender.try_send(ChatResponse::ModelError(
                         candle_core::Error::msg("Ignored sequence group: allocation impossible")
@@ -1708,6 +1704,7 @@ impl LLMEngine {
             }
         }
         self.execute_scheduler_ops(&scheduler_outputs, rank)?;
+        self.speculative_slots_reserved = false;
         if let Some((pipeline, _)) = self.get_pipeline(rank) {
             if (pipeline.has_mtp() || pipeline.has_dflash())
                 && scheduler_outputs.scheduled.len() == 1
@@ -1725,7 +1722,8 @@ impl LLMEngine {
                     } else {
                         pipeline.mtp_num_speculative + 1
                     };
-                    self.scheduler
+                    self.speculative_slots_reserved = self
+                        .scheduler
                         .block_engine
                         .reserve_additional_token_slots_for_seq(&seq, extra_tokens);
                 }
@@ -1747,6 +1745,16 @@ impl LLMEngine {
         self.sequence_groups.write().clear();
     }
 
+    fn finish_request_with_error(&mut self, group: &SequenceGroup) {
+        if let Some((pipeline, _)) = self.get_pipeline(0) {
+            pipeline.stream_decoders.write().remove(&group.group_id);
+        }
+        // No completion record signals failure to synchronous callers.
+        if let Some(Some(notify)) = self.sync_notifies.remove(&group.request_id) {
+            notify.notify_one();
+        }
+    }
+
     fn fail_current_scheduled_groups(&mut self, err: &candle_core::Error) {
         let scheduled = self.sequence_groups.read().clone();
         if scheduled.is_empty() {
@@ -1760,6 +1768,7 @@ impl LLMEngine {
             .collect::<Vec<_>>();
 
         for group in &scheduled {
+            self.finish_request_with_error(group);
             if let Some(sender) = &group.sender {
                 let _ = sender.try_send(ChatResponse::ModelError(message.clone()));
                 let _ = sender.try_send(ChatResponse::Done);
@@ -1987,12 +1996,14 @@ impl LLMEngine {
             let (pipeline, _) = guard.get_pipeline(rank).unwrap();
             let device = pipeline.device();
             let model_name = pipeline.name().to_string();
-            let use_dflash = pipeline.has_dflash()
+            let use_dflash = guard.speculative_slots_reserved
+                && pipeline.has_dflash()
                 && !is_prompt_request
                 && !is_embedding
                 && scheduled.len() == 1
                 && scheduled[0].sampling_params.mcp_mode.is_none();
-            let use_mtp = !use_dflash
+            let use_mtp = guard.speculative_slots_reserved
+                && !use_dflash
                 && pipeline.has_mtp()
                 && !is_prompt_request
                 && !is_embedding
@@ -2090,10 +2101,10 @@ impl LLMEngine {
                 let seq = Self::primary_sequence(&scheduled[0]);
                 let seq_guard = seq.deref();
                 let seq_images = seq_guard.get_images();
-                let seq_token_ids = seq_guard.get_token_ids();
-                let seq_num_cached_tokens = seq_guard.get_num_cached_tokens();
-                drop(seq_guard);
                 if let Some(images) = seq_images {
+                    let seq_token_ids = seq_guard.get_token_ids();
+                    let seq_num_cached_tokens = seq_guard.get_num_cached_tokens();
+                    drop(seq_guard);
                     if scheduled.len() > 1 {
                         candle_core::bail!(
                             "multimodal prefill does not support batching multiple sequence groups"
@@ -2559,6 +2570,9 @@ impl LLMEngine {
             return Ok(true);
         }
 
+        if finished_indices.len() == scheduled.len() {
+            return Ok(false);
+        }
         *scheduled = finished_groups;
         let batch_size = finished_indices.len();
         batch.logits = batch.logits.index_select(
@@ -2585,9 +2599,9 @@ impl LLMEngine {
         }
 
         for (result_, group) in zip(results, scheduled) {
-            match result_ {
+            let seq = Self::primary_sequence(group);
+            let finish_reason = match result_ {
                 Either::Left(logprobs) => {
-                    let seq = Self::primary_sequence(group);
                     if seq.deref().is_prompt() {
                         self.scheduler.print_free_blocks();
                         let prompt_finish_time = SystemTime::now();
@@ -2623,30 +2637,39 @@ impl LLMEngine {
                             self.send_stream_emission(rank, sender, group, &seq, emission, None);
                         }
                     }
-                    seq.deref_mut().add_token(logprobs);
+                    let mut seq = seq.deref_mut();
+                    seq.add_token(logprobs);
+                    if seq.get_len() - seq.get_prompt_len() < group.sampling_params.max_tokens {
+                        continue;
+                    }
+                    "length".to_owned()
                 }
                 Either::Right(finish_reason) => {
-                    let seq = Self::primary_sequence(group);
+                    seq.deref_mut().mark_computed();
                     self.apply_pending_finish_logprobs(rank, group, &seq);
-                    if let Some(sender) = &group.sender {
-                        let emission = self.collect_stream_emission_on_finish(rank, group, &seq);
-                        // When emission contains tool_calls, send_stream_emission
-                        // handles the two-chunk protocol (tool delta + finish) and
-                        // ignores this finish_reason.  For the non-tool branch the
-                        // sampler's finish_reason is forwarded as-is ("stop",
-                        // "length", etc.).
-                        self.send_stream_emission(
-                            rank,
-                            sender,
-                            group,
-                            &seq,
-                            emission,
-                            Some(finish_reason.clone()),
-                        );
-                    }
-                    seq.deref_mut().set_finish_reason(finish_reason);
+                    finish_reason
                 }
+            };
+            if let Some(sender) = &group.sender {
+                let emission = self.collect_stream_emission_on_finish(rank, group, &seq);
+                // When emission contains tool_calls, send_stream_emission
+                // handles the two-chunk protocol (tool delta + finish) and
+                // ignores this finish_reason.  For the non-tool branch the
+                // sampler's finish_reason is forwarded as-is ("stop",
+                // "length", etc.).
+                self.send_stream_emission(
+                    rank,
+                    sender,
+                    group,
+                    &seq,
+                    emission,
+                    Some(finish_reason.clone()),
+                );
             }
+            if let Some((pipeline, _)) = self.get_pipeline(rank) {
+                pipeline.stream_decoders.write().remove(&group.group_id);
+            }
+            seq.deref_mut().set_finish_reason(finish_reason);
         }
         Ok(())
     }
@@ -2911,7 +2934,7 @@ impl LLMEngine {
                         self.completion_records
                             .insert(group.request_id.clone(), (choices, usage));
                     }
-                    if let Some(Some(notify)) = self.sync_notifies.get(&group.request_id) {
+                    if let Some(Some(notify)) = self.sync_notifies.remove(&group.request_id) {
                         notify.notify_one();
                     }
                 }
@@ -3017,13 +3040,11 @@ impl LLMEngine {
         prefilled_reasoning_end: Option<String>,
     ) {
         let prompt_len = prompt.len();
-        let sync_notify = sync_notify.clone();
         if let Some(sync) = sync_notify {
             self.sync_notifies.insert(request_id.clone(), Some(sync));
         }
 
-        let sender_clone = sender.clone();
-        if let Some(sender) = sender_clone {
+        if let Some(sender) = sender {
             self.senders.insert(request_id.clone(), Some(sender));
         }
 
@@ -3056,8 +3077,7 @@ impl LLMEngine {
             include_usage,
             prefilled_reasoning_end,
         };
-        let mut waiting_tasks = self.waiting_tasks.write();
-        waiting_tasks.push(task);
+        self.waiting_tasks.push(task);
         self.seq_id += 1;
         self.group_id += 1;
     }

@@ -457,17 +457,15 @@ pub async fn chat_completions(
         // wait until current response finished
         tracing::warn!("waiting response for sync request {}", request_id_clone);
         sync_notify.as_ref().notified().await;
-        // Re-acquire read lock to get the response
-        // Note: we need to drop the lock later
-        let (choices, usage) = {
-            let model = data_clone.model.read();
-            if !model.completion_records.contains_key(&request_id_clone) {
-                return ChatResponder::ModelError(APIError::from(format!(
-                    "Unable to generate response for request {request_id_clone}"
-                )));
-            }
-            let record = &model.completion_records[&request_id_clone];
-            (record.0.clone(), record.1.clone())
+        let Some((choices, usage)) = data_clone
+            .model
+            .write()
+            .completion_records
+            .remove(&request_id_clone)
+        else {
+            return ChatResponder::ModelError(APIError::from(format!(
+                "Unable to generate response for request {request_id_clone}"
+            )));
         };
 
         let response = ChatCompletionResponse {

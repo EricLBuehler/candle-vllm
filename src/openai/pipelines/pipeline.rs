@@ -2980,213 +2980,160 @@ impl DefaultPipeline {
         logits: &Tensor,
         groups: &VecDeque<Arc<SequenceGroup>>,
     ) -> Result<Vec<TokenOrFinishReason>> {
-        let (
-            tokens_generated,
-            custom_stop_tokens,
-            frequency_panalties,
-            presence_panalties,
-            reference_tokens,
-        ): (
-            Vec<i32>,
-            Vec<Vec<String>>,
-            Vec<f32>,
-            Vec<f32>,
-            Vec<Vec<u32>>,
-        ) = groups
-            .into_par_iter()
+        let strategies: Vec<_> = groups
+            .iter()
             .map(|group| {
-                let sampling_params = &group.sampling_params;
-                let seq = group.get_seqs().values().next().unwrap();
-                let sq = seq.deref_mut();
-                let tokens = sq
-                    .get_token_ids()
-                    .iter()
-                    .map(|x| *x as u32)
-                    .collect::<Vec<_>>();
-                let generated = sq.get_len() - sq.get_prompt_len();
-
-                let custom_stop_token = match &sampling_params.stop {
-                    Some(StopTokens::Multi(v)) => v.to_vec(),
-                    Some(StopTokens::Single(v)) => {
-                        vec![v.clone()]
-                    }
-                    _ => vec![],
-                };
-
-                let ref_tokens = if (sampling_params.frequency_penalty != 0.
-                    || sampling_params.presence_penalty != 0.)
-                    && sampling_params.repeat_last_n.unwrap_or(128) < generated
-                {
-                    let start_at = tokens
-                        .len()
-                        .saturating_sub(sampling_params.repeat_last_n.unwrap_or(128));
-                    tokens[start_at..].to_vec()
+                let p = &group.sampling_params;
+                if p.temperature.is_some() {
+                    LogitsProcessor::get_strategy(p.temperature, p.top_k, p.top_p, p.min_p)
                 } else {
-                    vec![]
-                };
-                (
-                    if generated > sampling_params.max_tokens {
-                        -1i32
-                    } else {
-                        generated as i32
-                    },
-                    custom_stop_token,
-                    sampling_params.frequency_penalty,
-                    sampling_params.presence_penalty,
-                    ref_tokens,
-                )
-            })
-            .collect::<Vec<(i32, Vec<String>, f32, f32, Vec<u32>)>>()
-            .into_iter()
-            .fold(
-                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
-                |mut acc, (gen, stop, penalty1, penalty2, ref_t)| {
-                    acc.0.push(gen);
-                    acc.1.push(stop);
-                    acc.2.push(penalty1);
-                    acc.3.push(penalty2);
-                    acc.4.push(ref_t);
-                    acc
-                },
-            );
-
-        let logits = if frequency_panalties.iter().any(|&v| v != 1.0 && v != 0.)
-            || presence_panalties.iter().any(|&v| v != 1.0 && v != 0.)
-        {
-            self.logits_processor.apply_batch_repeat_penalty(
-                logits,
-                frequency_panalties,
-                presence_panalties,
-                reference_tokens,
-            )?
-        } else {
-            logits.to_owned()
-        };
-
-        let group_ids: Vec<usize> = groups.iter().map(|group| group.group_id).collect();
-        let param = &groups[0].sampling_params;
-        let sampling_params =
-            if param.temperature.is_some() && (param.top_k.is_some() || param.top_p.is_some()) {
-                Some(param.to_owned())
-            } else {
-                None
-            };
-
-        let next_tokens = self.logits_processor.sample(&logits, &sampling_params)?;
-        let result: Vec<TokenOrFinishReason> = next_tokens
-            .into_par_iter()
-            .enumerate()
-            .map(|(i, next_token)| {
-                let group_id = group_ids[i];
-                let group = groups
-                    .get(i)
-                    .expect("group index out of range for sampling");
-                let mut text = "".to_string();
-                let mut decoder_map = self.stream_decoders.write();
-                match decoder_map.get_mut(&group_id) {
-                    Some(decoder) => {
-                        if let Some(output) = decoder.step(next_token) {
-                            text = output
-                        }
-                    }
-                    _ => {
-                        let leaked: &'static _ = Box::leak(Box::new(self.tokenizer.clone()));
-                        let decoder = leaked.decode_stream(false);
-                        let wrapped = super::StreamWithTokenizer {
-                            _tokenizer: unsafe { Box::from_raw(leaked as *const _ as *mut _) },
-                            stream: decoder,
-                        };
-                        let mut boxed_decoder: Box<dyn super::DecodeStreamTrait + Send + Sync> =
-                            Box::new(wrapped);
-                        if let Some(output) = boxed_decoder.step(next_token) {
-                            text = output
-                        }
-                        //stream decoder for the new request
-                        decoder_map.insert(group_id, boxed_decoder);
-                    }
-                }
-
-                let custom_stop_token_match = !custom_stop_tokens[i].is_empty()
-                    && custom_stop_tokens[i].contains(&text.trim().to_string());
-
-                if group.sampling_params.mcp_mode.is_some() {
-                    let seq = group.get_seqs().values().next().unwrap();
-                    if self.tool_call_end_token_ids.contains(&next_token) {
-                        if !self.tool_call_start_token_ids.is_empty() {
-                            let has_start = self.output_contains_tool_call_start(seq);
-                            if !has_start {
-                                return Left(Logprobs {
-                                    token: next_token,
-                                    logprob: 0.0,
-                                    top_logprobs: Vec::<TopLogprob>::new(),
-                                    bytes: text,
-                                });
-                            }
-                        }
-                        let finish_logprobs = Logprobs {
-                            token: next_token,
-                            logprob: 0.0,
-                            top_logprobs: Vec::<TopLogprob>::new(),
-                            bytes: text,
-                        };
-                        seq.deref_mut().deref_mut().pending_finish_logprobs = Some(finish_logprobs);
-                        return Right("tool_calls".to_string());
-                    }
-                    if self.is_nested_tool_call_start(seq, next_token, &text) {
-                        warn!(
-                            "Nested tool-call start marker detected for request {}; finishing current tool call early",
-                            group.request_id
-                        );
-                        let finish_logprobs = Logprobs {
-                            token: next_token,
-                            logprob: 0.0,
-                            top_logprobs: Vec::<TopLogprob>::new(),
-                            bytes: text,
-                        };
-                        seq.deref_mut().deref_mut().pending_finish_logprobs = Some(finish_logprobs);
-                        return Right("tool_calls".to_string());
-                    }
-                    if self.tool_call_end_token_ids.is_empty()
-                        && self.json_end_token_id == Some(next_token)
-                    {
-                        let mut output_tokens: Vec<u32> = seq
-                            .deref()
-                            .get_output_tokens()
-                            .iter()
-                            .map(|logprob| logprob.token)
-                            .collect();
-                        output_tokens.push(next_token);
-                        if let Ok(decoded) = self.tokenizer.decode(&output_tokens, true) {
-                            if self.tool_call_regex.is_match(&decoded) {
-                                let finish_logprobs = Logprobs {
-                                    token: next_token,
-                                    logprob: 0.0,
-                                    top_logprobs: Vec::<TopLogprob>::new(),
-                                    bytes: text,
-                                };
-                                seq.deref_mut().deref_mut().pending_finish_logprobs =
-                                    Some(finish_logprobs);
-                                return Right("tool_calls".to_string());
-                            }
-                        }
-                    }
-                }
-
-                if tokens_generated[i] < 0 {
-                    Right("length".to_string())
-                } else if custom_stop_token_match || self.stop_token_ids.contains(&next_token) {
-                    Right("stop".to_string())
-                } else {
-                    Left(Logprobs {
-                        token: next_token,
-                        logprob: 0.0,
-                        top_logprobs: Vec::<TopLogprob>::new(),
-                        bytes: text,
-                    })
+                    self.logits_processor.sampling.clone()
                 }
             })
             .collect();
-        Ok(result)
+
+        let penalties = |group: &SequenceGroup| {
+            let p = &group.sampling_params;
+            p.frequency_penalty != 0. || p.presence_penalty != 0.
+        };
+        let logits = if groups.iter().any(|g| penalties(g)) {
+            let history = groups
+                .iter()
+                .map(|g| {
+                    if penalties(g) {
+                        let seq = g.get_seqs().values().next().unwrap();
+                        seq.deref()
+                            .penalty_context(g.sampling_params.repeat_last_n.unwrap_or(128))
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect();
+            self.logits_processor.apply_batch_repeat_penalty(
+                logits,
+                groups
+                    .iter()
+                    .map(|g| g.sampling_params.frequency_penalty)
+                    .collect(),
+                groups
+                    .iter()
+                    .map(|g| g.sampling_params.presence_penalty)
+                    .collect(),
+                history,
+            )?
+        } else {
+            logits.clone()
+        };
+
+        let next_tokens = self.logits_processor.sample_batch(&logits, &strategies)?;
+        let mut results = Vec::with_capacity(groups.len());
+        for (group, next_token) in groups.iter().zip(next_tokens) {
+            results.push(self.token_to_result(group, next_token, 0, true)?);
+        }
+        Ok(results)
+    }
+
+    fn token_to_result(
+        &self,
+        group: &SequenceGroup,
+        next_token: u32,
+        offset: usize,
+        check_tools: bool,
+    ) -> Result<TokenOrFinishReason> {
+        let seq = group.get_seqs().values().next().unwrap();
+        let generated = {
+            let seq = seq.deref();
+            seq.get_len() - seq.get_prompt_len() + offset
+        };
+        if generated >= group.sampling_params.max_tokens {
+            return Ok(Right("length".to_string()));
+        }
+        let text = self
+            .stream_decoders
+            .write()
+            .entry(group.group_id)
+            .or_default()
+            .step(&self.tokenizer, next_token)?
+            .unwrap_or_default();
+        let custom_stop_token_match = match &group.sampling_params.stop {
+            Some(StopTokens::Multi(v)) => v.iter().any(|s| s == text.trim()),
+            Some(StopTokens::Single(v)) => v == text.trim(),
+            _ => false,
+        };
+        if check_tools && group.sampling_params.mcp_mode.is_some() {
+            if self.tool_call_end_token_ids.contains(&next_token) {
+                if !self.tool_call_start_token_ids.is_empty() {
+                    let has_start = self.output_contains_tool_call_start(seq);
+                    if !has_start {
+                        return Ok(Left(Logprobs {
+                            token: next_token,
+                            logprob: 0.0,
+                            top_logprobs: Vec::<TopLogprob>::new(),
+                            bytes: text,
+                        }));
+                    }
+                }
+                let finish_logprobs = Logprobs {
+                    token: next_token,
+                    logprob: 0.0,
+                    top_logprobs: Vec::<TopLogprob>::new(),
+                    bytes: text,
+                };
+                seq.deref_mut().deref_mut().pending_finish_logprobs = Some(finish_logprobs);
+                return Ok(Right("tool_calls".to_string()));
+            }
+            if self.is_nested_tool_call_start(seq, next_token, &text) {
+                warn!(
+                            "Nested tool-call start marker detected for request {}; finishing current tool call early",
+                            group.request_id
+                        );
+                let finish_logprobs = Logprobs {
+                    token: next_token,
+                    logprob: 0.0,
+                    top_logprobs: Vec::<TopLogprob>::new(),
+                    bytes: text,
+                };
+                seq.deref_mut().deref_mut().pending_finish_logprobs = Some(finish_logprobs);
+                return Ok(Right("tool_calls".to_string()));
+            }
+            if self.tool_call_end_token_ids.is_empty() && self.json_end_token_id == Some(next_token)
+            {
+                let mut output_tokens: Vec<u32> = seq
+                    .deref()
+                    .get_output_tokens()
+                    .iter()
+                    .map(|logprob| logprob.token)
+                    .collect();
+                output_tokens.push(next_token);
+                if let Ok(decoded) = self.tokenizer.decode(&output_tokens, true) {
+                    if self.tool_call_regex.is_match(&decoded) {
+                        let finish_logprobs = Logprobs {
+                            token: next_token,
+                            logprob: 0.0,
+                            top_logprobs: Vec::<TopLogprob>::new(),
+                            bytes: text,
+                        };
+                        seq.deref_mut().deref_mut().pending_finish_logprobs = Some(finish_logprobs);
+                        return Ok(Right("tool_calls".to_string()));
+                    }
+                }
+            }
+        }
+
+        let params = &group.sampling_params;
+        if custom_stop_token_match
+            || params.stop_token_ids.contains(&(next_token as usize))
+            || (!params.ignore_eos && self.stop_token_ids.contains(&next_token))
+        {
+            Ok(Right("stop".to_string()))
+        } else {
+            Ok(Left(Logprobs {
+                token: next_token,
+                logprob: 0.0,
+                top_logprobs: Vec::<TopLogprob>::new(),
+                bytes: text,
+            }))
+        }
     }
 
     pub fn tokens_to_results(
@@ -3198,52 +3145,9 @@ impl DefaultPipeline {
             candle_core::bail!("MTP token conversion supports a single sequence group");
         }
         let group = groups.front().unwrap();
-        let seq = group.get_seqs().values().next().unwrap();
         let mut results = Vec::with_capacity(tokens.len());
         for &next_token in tokens {
-            let mut text = String::new();
-            let mut decoder_map = self.stream_decoders.write();
-            match decoder_map.get_mut(&group.group_id) {
-                Some(decoder) => {
-                    if let Some(output) = decoder.step(next_token) {
-                        text = output;
-                    }
-                }
-                None => {
-                    let leaked: &'static _ = Box::leak(Box::new(self.tokenizer.clone()));
-                    let decoder = leaked.decode_stream(false);
-                    let wrapped = super::StreamWithTokenizer {
-                        _tokenizer: unsafe { Box::from_raw(leaked as *const _ as *mut _) },
-                        stream: decoder,
-                    };
-                    let mut boxed_decoder: Box<dyn super::DecodeStreamTrait + Send + Sync> =
-                        Box::new(wrapped);
-                    if let Some(output) = boxed_decoder.step(next_token) {
-                        text = output;
-                    }
-                    decoder_map.insert(group.group_id, boxed_decoder);
-                }
-            }
-            drop(decoder_map);
-
-            let custom_stop_token_match = match &group.sampling_params.stop {
-                Some(StopTokens::Multi(v)) => v.contains(&text.trim().to_string()),
-                Some(StopTokens::Single(v)) => v == text.trim(),
-                _ => false,
-            };
-            let generated = seq.deref().get_len() - seq.deref().get_prompt_len() + results.len();
-            let result = if generated > group.sampling_params.max_tokens {
-                Right("length".to_string())
-            } else if custom_stop_token_match || self.stop_token_ids.contains(&next_token) {
-                Right("stop".to_string())
-            } else {
-                Left(Logprobs {
-                    token: next_token,
-                    logprob: 0.0,
-                    top_logprobs: Vec::<TopLogprob>::new(),
-                    bytes: text,
-                })
-            };
+            let result = self.token_to_result(group, next_token, results.len(), false)?;
             let finished = result.is_right();
             results.push(result);
             if finished {

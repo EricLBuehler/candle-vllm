@@ -53,11 +53,28 @@ pub enum KvCacheDtype {
     Turbo8,
     Turbo4,
     Turbo3,
+    Q8_0,
 }
 
 static GLOBAL_KVCACHE_DTYPE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 impl KvCacheDtype {
+    pub fn validate_backend(self) -> candle_core::Result<()> {
+        if self == Self::Q8_0 && !cfg!(feature = "metal") {
+            candle_core::bail!("Q8_0 KV cache requires Metal");
+        }
+        Ok(())
+    }
+
+    // Q8_0 packs 32 signed bytes with a two-byte scale.
+    pub(crate) fn storage_head_dim(self, dim: usize) -> usize {
+        if self == Self::Q8_0 {
+            dim.div_ceil(32) * 34
+        } else {
+            dim
+        }
+    }
+
     pub fn is_turboquant(&self) -> bool {
         matches!(self, Self::Turbo8 | Self::Turbo4 | Self::Turbo3)
     }
@@ -69,6 +86,7 @@ impl KvCacheDtype {
     pub fn from_str_opt(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "auto" | "bf16" | "bfloat16" => Some(Self::Auto),
+            "q8_0" | "q8-0" => Some(Self::Q8_0),
             "fp8" | "e4m3" => Some(Self::Fp8),
             "turbo8" | "k8v4" => Some(Self::Turbo8),
             "turbo4" | "4bit" => Some(Self::Turbo4),
@@ -84,6 +102,7 @@ impl KvCacheDtype {
             Self::Turbo8 => 2,
             Self::Turbo4 => 3,
             Self::Turbo3 => 4,
+            Self::Q8_0 => 5,
         }
     }
 
@@ -93,6 +112,7 @@ impl KvCacheDtype {
             2 => Self::Turbo8,
             3 => Self::Turbo4,
             4 => Self::Turbo3,
+            5 => Self::Q8_0,
             _ => Self::Auto,
         }
     }
@@ -120,6 +140,7 @@ impl std::fmt::Display for KvCacheDtype {
             Self::Turbo8 => write!(f, "turbo8"),
             Self::Turbo4 => write!(f, "turbo4"),
             Self::Turbo3 => write!(f, "turbo3"),
+            Self::Q8_0 => write!(f, "q8_0"),
         }
     }
 }
@@ -1162,6 +1183,9 @@ pub fn resolve_qwen3_hybrid_config(config: &Config) -> Qwen3HybridConfig {
 }
 
 pub fn qwen3_hybrid_layer_types(config: &Config) -> Option<Vec<String>> {
+    if config.is_qwen4() {
+        return Some(qwen4::resolve_qwen4_layer_types(config));
+    }
     if !is_qwen3_hybrid_arch(config) {
         return None;
     }
@@ -1169,6 +1193,13 @@ pub fn qwen3_hybrid_layer_types(config: &Config) -> Option<Vec<String>> {
 }
 
 impl Config {
+    pub(crate) fn is_qwen4(&self) -> bool {
+        self.architectures
+            .as_ref()
+            .and_then(|a| a.first())
+            .is_some_and(|a| qwen4::is_qwen4_arch_name(a))
+    }
+
     pub fn kv_cache_num_layers(&self) -> usize {
         if let Some(layer_types) = qwen3_hybrid_layer_types(self) {
             return layer_types
